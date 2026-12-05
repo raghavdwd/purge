@@ -5,10 +5,10 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    width: 1000
-    height: 680
-    minimumWidth: 720
-    minimumHeight: 480
+    width: 1040
+    height: 700
+    minimumWidth: 760
+    minimumHeight: 520
     visible: true
     title: "Purge"
     color: theme.background
@@ -26,6 +26,30 @@ ApplicationWindow {
     // revision too, not only the selection.
     property int modelRevision: backend.revision
     readonly property var current: win.hasSelection && modelRevision >= 0 ? backend.details(list.currentIndex) : null
+
+    // The facts worth knowing before an uninstall, as label/value rows.
+    // A row other packages depend on is flagged, because pacman will refuse.
+    function specRows() {
+        if (!win.current)
+            return []
+        const rows = []
+        const add = (label, value, warn) => {
+            if (value)
+                rows.push({ label: label, value: value, warn: warn || false })
+        }
+        add(qsTr("Version"), win.current.version)
+        add(qsTr("Installed size"), win.current.size)
+        add(qsTr("Installed"), win.current.installed)
+        add(qsTr("Package"), win.current.package)
+        if (win.current.source === 1) {
+            add(qsTr("Source"), qsTr("Flatpak"))
+            add(qsTr("Installation"), win.current.installation === "system" ? qsTr("System") : qsTr("User"))
+        } else {
+            add(qsTr("Source"), qsTr("Arch package"))
+        }
+        add(qsTr("Required by"), win.current.requiredBy, true)
+        return rows
+    }
 
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
@@ -52,16 +76,25 @@ ApplicationWindow {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 16
-            spacing: 12
+            spacing: 0
 
+            // Header: the mark, search, refresh.
             RowLayout {
                 Layout.fillWidth: true
+                Layout.margins: 16
+                Layout.bottomMargin: 12
                 spacing: 12
 
+                Image {
+                    source: "qrc:/purge.svg"
+                    Layout.preferredWidth: 26
+                    Layout.preferredHeight: 26
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                }
                 Label {
                     text: "Purge"
-                    font.pixelSize: 22
+                    font.pixelSize: 20
                     font.bold: true
                 }
                 TextField {
@@ -73,6 +106,14 @@ ApplicationWindow {
                     onTextChanged: backend.query = text
                     onAccepted: if (win.hasSelection) confirm.open()
                     Component.onCompleted: forceActiveFocus()
+                }
+                Button {
+                    text: "×"
+                    visible: search.text !== ""
+                    Layout.preferredWidth: 36
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: search.text = ""
                 }
                 Button {
                     objectName: "refreshButton"
@@ -87,75 +128,106 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: 12
+                spacing: 0
 
                 // The list of installed applications.
-                Rectangle {
-                    Layout.preferredWidth: 340
+                ColumnLayout {
+                    Layout.preferredWidth: 360
                     Layout.fillHeight: true
-                    color: theme.colors.lighter_background || theme.background
-                    border.color: theme.colors.selection
-                    radius: theme.radius
+                    Layout.leftMargin: 16
+                    Layout.rightMargin: 16
+                    spacing: 8
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 8
-                        spacing: 4
+                    Label {
+                        objectName: "count"
+                        text: qsTr("%Ln applications", "", list.count)
+                        color: theme.colors.muted || theme.foreground
+                        font.pixelSize: 13
+                    }
 
-                        Label {
-                            objectName: "count"
-                            Layout.fillWidth: true
-                            text: qsTr("%Ln applications", "", list.count)
-                            color: theme.colors.muted || theme.foreground
-                        }
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
 
                         ListView {
                             id: list
                             objectName: "list"
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
+                            anchors.fill: parent
                             clip: true
                             model: backend.apps
+                            spacing: 2
+                            highlightMoveDuration: 90
                             onCountChanged: if (count > 0 && currentIndex < 0) currentIndex = 0
                             delegate: Rectangle {
                                 required property string name
-                                required property string icon
+                                required property string iconUrl
                                 required property string packageName
                                 required property int source
                                 required property int index
 
                                 width: ListView.view.width
-                                height: 56
-                                radius: Math.min(4, theme.radius)
-                                color: ListView.isCurrentItem ? theme.colors.selection : "transparent"
+                                height: 62
+                                radius: Math.min(6, theme.radius)
+                                // A tone step over the background, never a solid
+                                // fill: a solid selection can outshine the text
+                                // on it in some themes.
+                                color: ListView.isCurrentItem ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.5) : rowMouse.containsMouse ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.2) : "transparent"
 
                                 Rectangle {
-                                    id: avatar
+                                    visible: ListView.isCurrentItem
                                     anchors.left: parent.left
-                                    anchors.leftMargin: 10
+                                    anchors.leftMargin: 2
                                     anchors.verticalCenter: parent.verticalCenter
-                                    width: 34
-                                    height: 34
-                                    radius: Math.min(8, theme.radius)
+                                    width: 3
+                                    height: 28
+                                    radius: 1.5
                                     color: theme.accent
-                                    Label {
-                                        anchors.centerIn: parent
-                                        text: name.charAt(0).toUpperCase()
-                                        color: theme.accentForeground
-                                        font.bold: true
+                                }
+
+                                Item {
+                                    id: rowIconBox
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 14
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 42
+                                    height: 42
+
+                                    Image {
+                                        id: rowIcon
+                                        anchors.fill: parent
+                                        source: iconUrl
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                    }
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        radius: Math.min(10, theme.radius)
+                                        color: theme.accent
+                                        visible: rowIcon.status !== Image.Ready
+                                        Label {
+                                            anchors.centerIn: parent
+                                            text: name.charAt(0).toUpperCase()
+                                            color: theme.accentForeground
+                                            font.pixelSize: 18
+                                            font.bold: true
+                                        }
                                     }
                                 }
 
                                 ColumnLayout {
-                                    anchors.left: avatar.right
-                                    anchors.leftMargin: 10
+                                    anchors.left: rowIconBox.right
+                                    anchors.leftMargin: 12
                                     anchors.right: parent.right
-                                    anchors.rightMargin: 10
+                                    anchors.rightMargin: 12
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 0
+                                    spacing: 1
                                     Label {
                                         Layout.fillWidth: true
                                         text: name
+                                        color: theme.foreground
+                                        font.pixelSize: 15
+                                        font.bold: ListView.isCurrentItem
+                                        horizontalAlignment: Text.AlignLeft
                                         elide: Text.ElideRight
                                     }
                                     Label {
@@ -163,12 +235,16 @@ ApplicationWindow {
                                         text: source === 0 ? qsTr("Arch package") : qsTr("Flatpak")
                                         color: theme.colors.muted || theme.foreground
                                         font.pixelSize: 12
+                                        horizontalAlignment: Text.AlignLeft
                                         elide: Text.ElideRight
                                     }
                                 }
 
                                 MouseArea {
+                                    id: rowMouse
                                     anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
                                     preventStealing: true
                                     onClicked: list.currentIndex = index
                                     onDoubleClicked: confirm.open()
@@ -176,103 +252,212 @@ ApplicationWindow {
                             }
                         }
 
-                        Label {
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignHCenter
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 6
                             visible: list.count === 0 && !backend.busy
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.Wrap
-                            text: qsTr("No applications found")
-                            color: theme.colors.muted || theme.foreground
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                text: backend.query !== "" ? qsTr("No applications match your search") : qsTr("No applications found")
+                                color: theme.colors.muted || theme.foreground
+                                font.pixelSize: 16
+                            }
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                visible: backend.query !== ""
+                                text: qsTr("Press Esc to clear the search")
+                                color: theme.colors.muted || theme.foreground
+                                font.pixelSize: 12
+                            }
                         }
                     }
                 }
 
-                // What the selection will remove.
+                // One hairline is the whole separation between the panes.
                 Rectangle {
+                    Layout.preferredWidth: 1
+                    Layout.fillHeight: true
+                    color: Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.5)
+                }
+
+                // The selected app, as its own page.
+                ColumnLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    color: theme.colors.lighter_background || theme.background
-                    border.color: theme.colors.selection
-                    radius: theme.radius
+                    Layout.leftMargin: 28
+                    Layout.rightMargin: 28
+                    Layout.topMargin: 20
+                    Layout.bottomMargin: 16
+                    spacing: 10
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 24
-                        spacing: 10
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 20
+                        visible: win.hasSelection
 
-                        Label {
-                            objectName: "detailName"
-                            visible: win.hasSelection
-                            Layout.fillWidth: true
-                            text: win.current ? win.current.name : ""
-                            font.pixelSize: 28
-                            font.bold: true
-                            elide: Text.ElideRight
-                        }
-                        Label {
-                            objectName: "detailSource"
-                            visible: win.hasSelection
-                            Layout.fillWidth: true
-                            text: win.current && win.current.source === 0 ? qsTr("Arch package") : qsTr("Flatpak")
-                            color: theme.accent
-                        }
-                        Label {
-                            objectName: "detailPackage"
-                            visible: win.hasSelection
-                            Layout.fillWidth: true
-                            text: qsTr("Package: %1").arg(win.current ? win.current.package : "")
-                            color: theme.colors.muted || theme.foreground
-                            wrapMode: Text.Wrap
-                        }
-                        Label {
-                            objectName: "detailHint"
-                            visible: !win.hasSelection
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignHCenter
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.Wrap
-                            text: qsTr("Select an application")
-                            color: theme.colors.muted || theme.foreground
+                        Item {
+                            Layout.preferredWidth: 104
+                            Layout.preferredHeight: 104
+
+                            Image {
+                                id: detailIcon
+                                anchors.fill: parent
+                                source: win.current ? win.current.iconUrl : ""
+                                fillMode: Image.PreserveAspectFit
+                                smooth: true
+                            }
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: Math.min(20, theme.radius)
+                                color: theme.accent
+                                visible: detailIcon.status !== Image.Ready
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: win.current ? win.current.name.charAt(0).toUpperCase() : ""
+                                    color: theme.accentForeground
+                                    font.pixelSize: 40
+                                    font.bold: true
+                                }
+                            }
                         }
 
-                        Item { Layout.fillHeight: true }
-
-                        Label {
-                            objectName: "status"
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            text: backend.status
-                            color: theme.colors.muted || theme.foreground
-                            wrapMode: Text.Wrap
-                        }
-                        Label {
-                            objectName: "error"
-                            Layout.fillWidth: true
-                            visible: text !== ""
-                            text: backend.error
-                            color: theme.colors.red || theme.foreground
-                            wrapMode: Text.Wrap
-                        }
-                        Button {
-                            id: removeButton
-                            objectName: "removeButton"
-                            Layout.alignment: Qt.AlignRight
-                            enabled: win.hasSelection && !backend.busy
-                            highlighted: true
-                            focusPolicy: Qt.NoFocus
-                            text: qsTr("Remove")
-                            Material.roundedScale: theme.radius
-                            onClicked: confirm.open()
-                            // A highlighted button's caption ignores Material.foreground.
-                            contentItem: Label {
-                                text: removeButton.text
-                                font: removeButton.font
-                                color: theme.accentForeground
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
+                            spacing: 4
+                            Label {
+                                objectName: "detailName"
+                                Layout.fillWidth: true
+                                text: win.current ? win.current.name : ""
+                                color: theme.foreground
+                                font.pixelSize: 32
+                                font.bold: true
+                                horizontalAlignment: Text.AlignLeft
+                                elide: Text.ElideRight
+                            }
+                            Label {
+                                objectName: "detailSource"
+                                Layout.fillWidth: true
+                                text: win.current && win.current.source === 0 ? qsTr("Arch package") : qsTr("Flatpak")
+                                color: theme.accent
+                                font.pixelSize: 14
+                                horizontalAlignment: Text.AlignLeft
+                                elide: Text.ElideRight
                             }
                         }
                     }
+
+                    Label {
+                        objectName: "detailDescription"
+                        visible: win.hasSelection && text !== ""
+                        Layout.fillWidth: true
+                        text: win.current ? win.current.description : ""
+                        color: theme.foreground
+                        opacity: 0.78
+                        font.pixelSize: 15
+                        horizontalAlignment: Text.AlignLeft
+                        wrapMode: Text.Wrap
+                    }
+
+                    ColumnLayout {
+                        Layout.topMargin: 14
+                        spacing: 8
+                        visible: win.hasSelection
+
+                        Repeater {
+                            model: win.specRows()
+                            delegate: RowLayout {
+                                required property var modelData
+                                spacing: 16
+                                Label {
+                                    Layout.preferredWidth: 150
+                                    text: modelData.label
+                                    color: theme.foreground
+                                    opacity: 0.55
+                                    font.pixelSize: 13
+                                    horizontalAlignment: Text.AlignLeft
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.value
+                                    color: modelData.warn ? theme.colors.red || theme.foreground : theme.foreground
+                                    font.pixelSize: 14
+                                    horizontalAlignment: Text.AlignLeft
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        objectName: "detailEmpty"
+                        visible: !win.hasSelection
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignHCenter
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        text: qsTr("Select an application")
+                        color: theme.colors.muted || theme.foreground
+                        font.pixelSize: 16
+                    }
+
+                    Item { Layout.fillHeight: true }
+
+                    Label {
+                        objectName: "error"
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        text: backend.error
+                        color: theme.colors.red || theme.foreground
+                        wrapMode: Text.Wrap
+                    }
+                    Button {
+                        id: removeButton
+                        objectName: "removeButton"
+                        Layout.alignment: Qt.AlignRight
+                        enabled: win.hasSelection && !backend.busy
+                        highlighted: true
+                        focusPolicy: Qt.NoFocus
+                        text: qsTr("Remove")
+                        Material.roundedScale: theme.radius
+                        onClicked: confirm.open()
+                        // A highlighted button's caption ignores Material.foreground.
+                        contentItem: Label {
+                            text: removeButton.text
+                            font: removeButton.font
+                            color: theme.accentForeground
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+            }
+
+            // Footer: what is happening, and the keys that matter.
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
+                color: Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.5)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.margins: 16
+                Layout.topMargin: 8
+                Layout.bottomMargin: 10
+                spacing: 16
+                Label {
+                    objectName: "status"
+                    text: backend.status
+                    color: theme.colors.muted || theme.foreground
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                }
+                Item { Layout.fillWidth: true }
+                Label {
+                    text: qsTr("Return to remove · Ctrl+R refresh · F1 shortcuts")
+                    color: theme.colors.muted || theme.foreground
+                    font.pixelSize: 12
                 }
             }
         }
@@ -292,24 +477,69 @@ ApplicationWindow {
             radius: theme.radius
         }
         ColumnLayout {
-            spacing: 16
+            spacing: 14
+            implicitWidth: 460
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            Label {
-                objectName: "confirmTitle"
+            RowLayout {
                 Layout.fillWidth: true
-                text: qsTr("Remove %1?").arg(win.current ? win.current.name : "")
-                font.pixelSize: 20
-                font.bold: true
-                wrapMode: Text.Wrap
+                spacing: 16
+
+                Item {
+                    Layout.preferredWidth: 52
+                    Layout.preferredHeight: 52
+
+                    Image {
+                        id: confirmIcon
+                        anchors.fill: parent
+                        source: win.current ? win.current.iconUrl : ""
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: Math.min(12, theme.radius)
+                        color: theme.accent
+                        visible: confirmIcon.status !== Image.Ready
+                        Label {
+                            anchors.centerIn: parent
+                            text: win.current ? win.current.name.charAt(0).toUpperCase() : ""
+                            color: theme.accentForeground
+                            font.pixelSize: 24
+                            font.bold: true
+                        }
+                    }
+                }
+
+                Label {
+                    objectName: "confirmTitle"
+                    Layout.fillWidth: true
+                    text: qsTr("Remove %1?").arg(win.current ? win.current.name : "")
+                    color: theme.foreground
+                    font.pixelSize: 20
+                    font.bold: true
+                    horizontalAlignment: Text.AlignLeft
+                    wrapMode: Text.Wrap
+                }
             }
+
             Label {
                 Layout.fillWidth: true
                 text: qsTr("This uninstalls %1 and any packages only it needs. This cannot be undone.")
                       .arg(win.current ? win.current.package : "")
                 wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
                 color: theme.colors.muted || theme.foreground
+            }
+            Label {
+                objectName: "confirmSize"
+                Layout.fillWidth: true
+                visible: win.current && win.current.size !== ""
+                text: qsTr("You will free %1.").arg(win.current ? win.current.size : "")
+                color: theme.foreground
+                horizontalAlignment: Text.AlignLeft
+                font.bold: true
             }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
@@ -374,13 +604,13 @@ ApplicationWindow {
                     { keys: "Ctrl+Q", action: qsTr("Quit") },
                     { keys: "Ctrl+R", action: qsTr("Refresh the list") },
                     { keys: "Up / Down", action: qsTr("Move the selection") },
-                    { keys: "Return", action: qsTr("Remove the selected app") }
+                    { keys: "Return / Delete", action: qsTr("Remove the selected app") }
                 ]
                 delegate: RowLayout {
                     required property var modelData
                     spacing: 24
                     Label {
-                        Layout.preferredWidth: 88
+                        Layout.preferredWidth: 110
                         text: modelData.keys
                         color: theme.accent
                         font.bold: true

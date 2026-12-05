@@ -67,6 +67,7 @@ QString fakePacman(const QString &directory) {
     const QString command = directory + "/pacman";
     write(command,
           "#!/bin/bash\n"
+          "if [ \"$1\" = \"-Qi\" ]; then cat '" + directory + "/info.txt'; exit 0; fi\n"
           "if [ \"$1\" = \"-Qqe\" ]; then cat '" + directory + "/explicit.txt'; exit 0; fi\n"
           "if [ \"$1\" = \"-Qo\" ]; then shift; for p in \"$@\"; do "
           "awk -F'|' -v p=\"$p\" '$1==p {print p \" is owned by \" $2 \" 1.0\"}' '" + directory + "/owned.txt'; "
@@ -109,7 +110,19 @@ QString setupApps(const QString &directory) {
     write(directory + "/explicit.txt", "foot\ndiscord\n");
     write(directory + "/owned.txt", apps + "/foot.desktop|foot\n" + apps + "/discord.desktop|discord\n"
                                          + apps + "/orphan.desktop|orphan\n");
-    write(directory + "/flatpaks.txt", "com.stremio.Stremio\tsystem\n");
+    write(directory + "/flatpaks.txt", "com.stremio.Stremio\tsystem\t1.3.0\t134.0 MB\n");
+    write(directory + "/info.txt", "Name            : foot\n"
+                                   "Version         : 1.28.0-2\n"
+                                   "Description     : Fast terminal\n"
+                                   "Installed Size  : 812.19 KiB\n"
+                                   "Install Date    : Thu 05 Nov 2026 10:16:36 AM IST\n"
+                                   "Required By     : discord\n"
+                                   "\n"
+                                   "Name            : discord\n"
+                                   "Version         : 0.0.1\n"
+                                   "Description     : Chat client\n"
+                                   "Installed Size  : 200 MiB\n"
+                                   "Required By     : None\n");
     return apps;
 }
 
@@ -246,6 +259,28 @@ private slots:
                  QString("com.stremio.Stremio"));
         QCOMPARE(backend.apps()->index(2, 0).data(ApplicationModel::SourceRole).toInt(), 1);
         QCOMPARE(backend.status(), QString("Ready"));
+        const QVariantMap foot = backend.details(1);
+        QCOMPARE(foot.value("version").toString(), QString("1.28.0-2"));
+        QCOMPARE(foot.value("size").toString(), QString("812.19 KiB"));
+        QCOMPARE(foot.value("description").toString(), QString("Fast terminal"));
+        QCOMPARE(foot.value("requiredBy").toString(), QString("discord"));
+        QCOMPARE(foot.value("installed").toString(), QString("Thu 05 Nov 2026 10:16:36 AM IST"));
+        const QVariantMap stremio = backend.details(2);
+        QCOMPARE(stremio.value("version").toString(), QString("1.3.0"));
+        QCOMPARE(stremio.value("size").toString(), QString("134.0 MB"));
+        QCOMPARE(stremio.value("installation").toString(), QString("system"));
+    }
+
+    void backendResolvesThemeIcons() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString icons = dir.path() + "/icons";
+        QVERIFY(QDir().mkpath(icons + "/hicolor/scalable/apps"));
+        QVERIFY(write(icons + "/hicolor/scalable/apps/foot.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()), icons);
+        QTRY_COMPARE(backend.apps()->rowCount(), 3);
+        QVERIFY(backend.apps()->index(1, 0).data(ApplicationModel::IconUrlRole).toString().contains("foot.svg"));
+        QVERIFY(backend.apps()->index(0, 0).data(ApplicationModel::IconUrlRole).toString().isEmpty());
     }
 
     void backendFiltersByName() {
@@ -292,7 +327,7 @@ private slots:
     void backendRemovesAUserFlatpakDirectly() {
         QTemporaryDir dir;
         setupApps(dir.path());
-        write(dir.filePath("flatpaks.txt"), "com.stremio.Stremio\tuser\n");
+        write(dir.filePath("flatpaks.txt"), "com.stremio.Stremio\tuser\t1.3.0\t134.0 MB\n");
         Backend backend(dir.path() + "/apps", fakePacman(dir.path()), fakeFlatpak(dir.path()),
                         fakePkexec(dir.path()));
         QTRY_COMPARE(backend.apps()->rowCount(), 3);
@@ -534,6 +569,9 @@ private slots:
         QTest::keyClick(window, Qt::Key_O);
         QCOMPARE(list->property("count").toInt(), 1);
         QCOMPARE(detailName->property("text").toString(), QString("Foot"));
+        auto *detailDescription = item(window->contentItem(), "detailDescription");
+        QVERIFY(detailDescription);
+        QCOMPARE(detailDescription->property("text").toString(), QString("Fast terminal"));
         QTest::keyClick(window, Qt::Key_Escape);
         QCOMPARE(list->property("count").toInt(), 3);
 

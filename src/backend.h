@@ -1,22 +1,28 @@
 #pragma once
 
 #include <QAbstractItemModel>
+#include <QHash>
 #include <QProcess>
-#include <QSet>
 #include <QSortFilterProxyModel>
-#include <QVariantMap>
 #include <QStringList>
+#include <QVariantMap>
 #include <QVector>
 
 #include <memory>
 
 class QEventLoopLocker;
 
-// One installed application, with the package or Flatpak that owns its launcher.
+// One installed application, with the package or Flatpak that owns its launcher
+// and what pacman or Flatpak report about it.
 struct Application {
     QString name;
-    QString icon;
+    QString iconPath;
     QString desktopFile;
+    QString description;
+    QString version;
+    QString size;
+    QString requiredBy;
+    QString installed;
     QString package;
     QString installation;
     bool flatpak = false;
@@ -33,7 +39,13 @@ public:
         IconRole,
         PackageRole,
         SourceRole,
-        InstallationRole
+        InstallationRole,
+        DescriptionRole,
+        VersionRole,
+        SizeRole,
+        RequiredByRole,
+        InstalledRole,
+        IconUrlRole
     };
     Q_ENUM(Role)
 
@@ -61,8 +73,27 @@ class Backend : public QObject {
     Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
 
 public:
+    // A launcher found on disk, before anything is known about its owner.
+    struct Candidate {
+        QString name;
+        QString iconName;
+        QString comment;
+        QString path;
+        QString flatpakId;
+    };
+
+    // What pacman reports about one package.
+    struct Info {
+        QString version;
+        QString description;
+        QString size;
+        QString requiredBy;
+        QString installed;
+    };
+
     explicit Backend(const QString &desktopDirectories = {}, const QString &pacman = {},
-                     const QString &flatpak = {}, const QString &pkexec = {}, QObject *parent = nullptr);
+                     const QString &flatpak = {}, const QString &pkexec = {},
+                     const QString &iconDirectories = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QAbstractItemModel *apps() { return &m_filtered; }
@@ -77,6 +108,8 @@ public:
     Q_INVOKABLE void remove(int row);
     Q_INVOKABLE QVariantMap details(int row) const;
 
+    static QHash<QString, Info> parsePacmanInfo(const QString &text);
+
 signals:
     void queryChanged();
     void statusChanged();
@@ -84,37 +117,35 @@ signals:
     void busyChanged();
     void revisionChanged();
 
-public:
-    struct Candidate {
-        QString name;
-        QString icon;
-        QString path;
-        QString flatpakId;
-    };
-
 private:
     void scanFinished();
+    void countFinished(QProcess *process, QString *target, bool *done, int generation);
     void setStatus(const QString &status);
     void setError(const QString &error);
     void setBusy(bool busy);
     static QStringList desktopDirectories();
+    static QStringList iconDirectories();
     static QString tool(const QString &name, const QString &override);
+    static QString resolveIcon(const QString &name, const QStringList &directories);
     static QVector<Candidate> readCandidates(const QStringList &directories);
 
     QString m_pacman;
     QString m_flatpak;
     QString m_pkexec;
     QStringList m_directories;
+    QStringList m_icons;
     ApplicationModel m_model;
     QSortFilterProxyModel m_filtered;
     QProcess m_explicit;
     QProcess m_owned;
+    QProcess m_info;
     QProcess m_flatpaks;
     QProcess m_remove;
     std::unique_ptr<QEventLoopLocker> m_locker;
     QVector<Candidate> m_candidates;
     QString m_explicitText;
     QString m_ownedText;
+    QString m_infoText;
     QString m_flatpakText;
     QString m_query;
     QString m_status;
@@ -126,6 +157,7 @@ private:
     int m_revision = 0;
     bool m_explicitDone = false;
     bool m_ownedDone = false;
+    bool m_infoDone = false;
     bool m_flatpaksDone = false;
     bool m_busy = false;
     bool m_removing = false;
