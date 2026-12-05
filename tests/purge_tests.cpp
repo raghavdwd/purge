@@ -14,6 +14,8 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <unistd.h>
+
 #include "backend.h"
 #include "theme.h"
 #include "translator.h"
@@ -124,6 +126,23 @@ QString setupApps(const QString &directory) {
                                    "Installed Size  : 200 MiB\n"
                                    "Required By     : None\n");
     return apps;
+}
+
+// On top of the usual fixture: an AppImage with its launcher (the Exec
+// quotes a path containing a space, as real launchers do) and one loose in
+// the Applications folder with no launcher at all.
+QString setupAppImages(const QString &directory, QString *image, QString *launcher, QString *loose) {
+    const QString images = directory + "/Applications";
+    QDir().mkpath(images);
+    *image = directory + "/My Apps/balenaEtcher-1.19.0.AppImage";
+    QDir().mkpath(QFileInfo(*image).absolutePath());
+    write(*image, "fake-appimage-bytes");
+    *launcher = directory + "/apps/etcher.desktop";
+    write(*launcher, "[Desktop Entry]\nName=Balena Etcher\nExec=\"" + *image
+                         + "\" --log-level=warn\nComment=Flash OS images\n");
+    *loose = images + "/T3-Code-x86_64.AppImage";
+    write(*loose, "fake-appimage-bytes");
+    return images;
 }
 
 QJsonObject readCatalog(const QString &path) {
@@ -281,6 +300,78 @@ private slots:
         QTRY_COMPARE(backend.apps()->rowCount(), 3);
         QVERIFY(backend.apps()->index(1, 0).data(ApplicationModel::IconUrlRole).toString().contains("foot.svg"));
         QVERIFY(backend.apps()->index(0, 0).data(ApplicationModel::IconUrlRole).toString().isEmpty());
+    }
+
+    void backendListsAppImages() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        QString image, launcher, loose;
+        const QString images = setupAppImages(dir.path(), &image, &launcher, &loose);
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), images);
+        QTRY_COMPARE(backend.apps()->rowCount(), 5);
+        QCOMPARE(backend.apps()->index(0, 0).data(ApplicationModel::NameRole).toString(),
+                 QString("Balena Etcher"));
+        QCOMPARE(backend.apps()->index(0, 0).data(ApplicationModel::SourceRole).toInt(), 2);
+        const QVariantMap etcher = backend.details(0);
+        QCOMPARE(etcher.value("source").toInt(), 2);
+        QCOMPARE(etcher.value("version").toString(), QString("1.19.0"));
+        QCOMPARE(etcher.value("package").toString(), QString("balenaEtcher-1.19.0.AppImage"));
+        QCOMPARE(etcher.value("appImage").toString(), image);
+        QVERIFY(!etcher.value("size").toString().isEmpty());
+        QCOMPARE(backend.apps()->index(4, 0).data(ApplicationModel::NameRole).toString(), QString("T3 Code"));
+        QCOMPARE(backend.apps()->index(4, 0).data(ApplicationModel::SourceRole).toInt(), 2);
+    }
+
+    void backendRemovesAppImageAndItsLauncher() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        QString image, launcher, loose;
+        const QString images = setupAppImages(dir.path(), &image, &launcher, &loose);
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), images);
+        QTRY_COMPARE(backend.apps()->rowCount(), 5);
+        backend.remove(0);
+        QTRY_VERIFY(!QFileInfo::exists(image));
+        QVERIFY(!QFileInfo::exists(launcher));
+        QTRY_COMPARE(backend.status(), QString("Removed Balena Etcher"));
+    }
+
+    void backendRemovesLooseAppImage() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        QString image, launcher, loose;
+        const QString images = setupAppImages(dir.path(), &image, &launcher, &loose);
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), images);
+        QTRY_COMPARE(backend.apps()->rowCount(), 5);
+        backend.remove(4);
+        QTRY_VERIFY(!QFileInfo::exists(loose));
+        QTRY_COMPARE(backend.status(), QString("Removed T3 Code"));
+        QTRY_COMPARE(backend.apps()->rowCount(), 4);
+    }
+
+    void backendRemovesLockedAppImageWithPkexec() {
+        if (::geteuid() == 0)
+            QSKIP("root deletes read-only files anyway");
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        QString image, launcher, loose;
+        const QString images = setupAppImages(dir.path(), &image, &launcher, &loose);
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), images);
+        QTRY_COMPARE(backend.apps()->rowCount(), 5);
+        // A folder the user cannot write to: the file cannot unlink directly.
+        QVERIFY(QFile::setPermissions(loose, QFile::ReadOwner));
+        QVERIFY(QFile::setPermissions(images, QFile::ReadOwner | QFile::ExeOwner));
+        backend.remove(4);
+        QTRY_VERIFY(lines(dir.filePath("pkexec-called")) > 0);
+        const QStringList called = content(dir.filePath("pkexec-called")).split('\n', Qt::SkipEmptyParts);
+        QVERIFY(called.contains("rm"));
+        QVERIFY(called.contains("-f"));
+        QVERIFY(called.contains(loose));
+        QTRY_COMPARE(backend.status(), QString("Removed T3 Code"));
+        QFile::setPermissions(images, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     }
 
     void backendFiltersByName() {

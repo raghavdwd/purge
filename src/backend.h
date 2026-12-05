@@ -23,9 +23,11 @@ struct Application {
     QString size;
     QString requiredBy;
     QString installed;
+    QString appImagePath;
     QString package;
     QString installation;
     bool flatpak = false;
+    bool appImage = false;
 };
 
 // The list QML sees. A value the window displays is a role with a notify, not
@@ -80,6 +82,8 @@ public:
         QString comment;
         QString path;
         QString flatpakId;
+        QString appImagePath;
+        bool loose = false;
     };
 
     // What pacman reports about one package.
@@ -93,7 +97,8 @@ public:
 
     explicit Backend(const QString &desktopDirectories = {}, const QString &pacman = {},
                      const QString &flatpak = {}, const QString &pkexec = {},
-                     const QString &iconDirectories = {}, QObject *parent = nullptr);
+                     const QString &iconDirectories = {}, const QString &appImageDirectories = {},
+                     QObject *parent = nullptr);
     ~Backend() override;
 
     QAbstractItemModel *apps() { return &m_filtered; }
@@ -119,21 +124,25 @@ signals:
 
 private:
     void scanFinished();
+    void removeAppImage(const Application &app);
     void countFinished(QProcess *process, QString *target, bool *done, int generation);
     void setStatus(const QString &status);
     void setError(const QString &error);
     void setBusy(bool busy);
     static QStringList desktopDirectories();
     static QStringList iconDirectories();
+    static QStringList defaultAppImageDirectories();
     static QString tool(const QString &name, const QString &override);
     static QString resolveIcon(const QString &name, const QStringList &directories);
-    static QVector<Candidate> readCandidates(const QStringList &directories);
+    static QVector<Candidate> readCandidates(const QStringList &directories,
+                                             const QStringList &appImageDirectories);
 
     QString m_pacman;
     QString m_flatpak;
     QString m_pkexec;
     QStringList m_directories;
     QStringList m_icons;
+    QStringList m_appImageDirectories;
     ApplicationModel m_model;
     QSortFilterProxyModel m_filtered;
     QProcess m_explicit;

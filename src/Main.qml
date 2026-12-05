@@ -41,7 +41,10 @@ ApplicationWindow {
         add(qsTr("Installed size"), win.current.size)
         add(qsTr("Installed"), win.current.installed)
         add(qsTr("Package"), win.current.package)
-        if (win.current.source === 1) {
+        if (win.current.source === 2) {
+            add(qsTr("Source"), qsTr("AppImage"))
+            add(qsTr("File"), win.current.appImage)
+        } else if (win.current.source === 1) {
             add(qsTr("Source"), qsTr("Flatpak"))
             add(qsTr("Installation"), win.current.installation === "system" ? qsTr("System") : qsTr("User"))
         } else {
@@ -232,7 +235,7 @@ ApplicationWindow {
                                     }
                                     Label {
                                         Layout.fillWidth: true
-                                        text: source === 0 ? qsTr("Arch package") : qsTr("Flatpak")
+                                        text: source === 0 ? qsTr("Arch package") : source === 1 ? qsTr("Flatpak") : qsTr("AppImage")
                                         color: theme.colors.muted || theme.foreground
                                         font.pixelSize: 12
                                         horizontalAlignment: Text.AlignLeft
@@ -339,7 +342,7 @@ ApplicationWindow {
                             Label {
                                 objectName: "detailSource"
                                 Layout.fillWidth: true
-                                text: win.current && win.current.source === 0 ? qsTr("Arch package") : qsTr("Flatpak")
+                                text: win.current && win.current.source === 0 ? qsTr("Arch package") : win.current && win.current.source === 1 ? qsTr("Flatpak") : qsTr("AppImage")
                                 color: theme.accent
                                 font.pixelSize: 14
                                 horizontalAlignment: Text.AlignLeft
@@ -526,8 +529,10 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("This uninstalls %1 and any packages only it needs. This cannot be undone.")
-                      .arg(win.current ? win.current.package : "")
+                text: win.current && win.current.source === 2
+                      ? qsTr("This deletes %1 from this computer. This cannot be undone.").arg(win.current.package)
+                      : qsTr("This uninstalls %1 and any packages only it needs. This cannot be undone.")
+                        .arg(win.current ? win.current.package : "")
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignLeft
                 color: theme.colors.muted || theme.foreground

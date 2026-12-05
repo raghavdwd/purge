@@ -5,6 +5,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocale>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -13,6 +14,8 @@
 #include <algorithm>
 
 namespace {
+
+QString execExecutable(const QString &exec);
 
 // Desktop entries are INI-like, but only the untranslated, plain keys matter
 // here: the localized Name[da] lines must not win over Name.
@@ -48,12 +51,25 @@ Backend::Candidate readDesktopFile(const QString &path) {
     if (hidden || name.isEmpty() || exec.isEmpty())
         return {};
 
+    // A launcher whose executable is an AppImage file belongs to that file,
+    // not to a package: Gear Lever and AppImageLauncher write these.
+    QString appImagePath;
+    const QString executable = execExecutable(exec);
+    if (executable.endsWith(".appimage", Qt::CaseInsensitive)) {
+        const QString resolved = QDir::isAbsolutePath(executable)
+                                       ? executable
+                                       : QFileInfo(path).absolutePath() + '/' + executable;
+        if (QFileInfo::exists(resolved))
+            appImagePath = QFileInfo(resolved).absoluteFilePath();
+    }
+
     Backend::Candidate candidate;
     candidate.name = name;
     candidate.iconName = icon;
     candidate.comment = comment;
     candidate.path = path;
     candidate.flatpakId = flatpakId;
+    candidate.appImagePath = appImagePath;
     return candidate;
 }
 
@@ -97,6 +113,64 @@ QString resolveIconFile(const QString &name, const QStringList &directories) {
     return {};
 }
 
+// The executable a launcher runs: its first token, quoted paths kept whole,
+// with a leading "env" and its VAR=value words skipped.
+QString execExecutable(const QString &exec) {
+    QString rest = exec.trimmed();
+    for (int i = 0; i < 4 && !rest.isEmpty(); ++i) {
+        QString token;
+        qsizetype used = 0;
+        if (rest.startsWith('"')) {
+            const qsizetype end = rest.indexOf('"', 1);
+            token = end > 0 ? rest.mid(1, end - 1) : rest.mid(1);
+            used = end > 0 ? end + 1 : rest.size();
+        } else {
+            token = rest.section(' ', 0, 0).section('\t', 0, 0);
+            used = token.size();
+        }
+        if (token == "env" || (token.contains('=') && !token.contains('/'))) {
+            rest = rest.mid(used).trimmed();
+            continue;
+        }
+        return token;
+    }
+    return {};
+}
+
+QString formatSize(qint64 bytes) {
+    const QLocale locale;
+    if (bytes < 1024)
+        return QString("%1 B").arg(locale.toString(bytes));
+    if (bytes < 1024 * 1024)
+        return QString("%1 KiB").arg(locale.toString(bytes / 1024.0, 'f', 1));
+    if (bytes < static_cast<qint64>(1024) * 1024 * 1024)
+        return QString("%1 MiB").arg(locale.toString(bytes / (1024.0 * 1024), 'f', 1));
+    return QString("%1 GiB").arg(locale.toString(bytes / (1024.0 * 1024 * 1024), 'f', 1));
+}
+
+// "T3-Code-x86_64.AppImage" becomes "T3 Code": extension, architecture and
+// version tails are packaging noise, not part of the app's name.
+QString humanAppImageName(const QString &fileName) {
+    QString base = fileName;
+    const qsizetype dot = base.lastIndexOf('.');
+    if (dot > 0 && base.mid(dot + 1).compare("appimage", Qt::CaseInsensitive) == 0)
+        base = base.left(dot);
+    static const QRegularExpression arch(R"re([\s_-]+(x86_64|x64|amd64|aarch64|arm64|linux64)\s*$)re",
+                                          QRegularExpression::CaseInsensitiveOption);
+    base.replace(arch, "");
+    static const QRegularExpression version(R"re([\s_-]+v?\d+(\.\d+)+.*$)re");
+    base.replace(version, "");
+    base.replace('_', ' ').replace('-', ' ');
+    base = base.simplified();
+    return base.isEmpty() ? fileName : base;
+}
+
+QString versionFromFileName(const QString &fileName) {
+    static const QRegularExpression version(R"re((\d+\.\d+(?:\.\d+)?))re");
+    const auto match = version.match(fileName);
+    return match.hasMatch() ? match.captured(1) : QString();
+}
+
 QString cleanSize(const QString &size) {
     // Flatpak reports sizes with a non-breaking space before the unit.
     return QString(size).replace(QChar(0xA0), ' ').trimmed();
@@ -123,7 +197,7 @@ QVariant ApplicationModel::data(const QModelIndex &index, int role) const {
     case PackageRole:
         return app.package;
     case SourceRole:
-        return app.flatpak ? 1 : 0;
+        return app.appImage ? 2 : app.flatpak ? 1 : 0;
     case InstallationRole:
         return app.installation;
     case DescriptionRole:
@@ -159,7 +233,8 @@ Application ApplicationModel::applicationAt(int row) const {
 }
 
 Backend::Backend(const QString &desktopDirectories, const QString &pacman, const QString &flatpak,
-                 const QString &pkexec, const QString &iconDirectories, QObject *parent)
+                 const QString &pkexec, const QString &iconDirectories, const QString &appImageDirectories,
+                 QObject *parent)
     : QObject(parent),
       m_pacman(tool("pacman", pacman)),
       m_flatpak(tool("flatpak", flatpak)),
@@ -167,7 +242,13 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
       m_directories(desktopDirectories.isEmpty() ? Backend::desktopDirectories()
                                                   : desktopDirectories.split(':', Qt::SkipEmptyParts)),
       m_icons(iconDirectories.isEmpty() ? Backend::iconDirectories()
-                                         : iconDirectories.split(':', Qt::SkipEmptyParts)) {
+                                         : iconDirectories.split(':', Qt::SkipEmptyParts)),
+      // A caller who points at fake desktop folders is testing, and gets no
+      // loose AppImages from the real home unless they ask for some.
+      m_appImageDirectories(!appImageDirectories.isEmpty() ? appImageDirectories.split(':', Qt::SkipEmptyParts)
+                                                           : desktopDirectories.isEmpty()
+                                                                 ? Backend::defaultAppImageDirectories()
+                                                                 : QStringList{}) {
     m_filtered.setSourceModel(&m_model);
     m_filtered.setFilterRole(ApplicationModel::NameRole);
     m_filtered.setFilterCaseSensitivity(Qt::CaseInsensitive);
@@ -267,11 +348,17 @@ QStringList Backend::iconDirectories() {
     return directories;
 }
 
+QStringList Backend::defaultAppImageDirectories() {
+    return {QDir::homePath() + "/Applications", QDir::homePath() + "/AppImages",
+            QDir::homePath() + "/Downloads"};
+}
+
 QString Backend::resolveIcon(const QString &name, const QStringList &directories) {
     return resolveIconFile(name, directories);
 }
 
-QVector<Backend::Candidate> Backend::readCandidates(const QStringList &directories) {
+QVector<Backend::Candidate> Backend::readCandidates(const QStringList &directories,
+                                                     const QStringList &appImageDirectories) {
     QVector<Candidate> candidates;
     QSet<QString> seen;
     for (const QString &directory : directories) {
@@ -283,6 +370,29 @@ QVector<Backend::Candidate> Backend::readCandidates(const QStringList &directori
             const Candidate candidate = readDesktopFile(file.absoluteFilePath());
             if (!candidate.name.isEmpty())
                 candidates << candidate;
+        }
+    }
+
+    // AppImages with no launcher still count as installed apps. The ones a
+    // launcher already covers are skipped, so nothing is listed twice.
+    QSet<QString> linked;
+    for (const Candidate &candidate : candidates)
+        if (!candidate.appImagePath.isEmpty()) {
+            linked.insert(QFileInfo(candidate.appImagePath).absoluteFilePath());
+            linked.insert(QFileInfo(candidate.appImagePath).canonicalFilePath());
+        }
+    for (const QString &directory : appImageDirectories) {
+        for (const QFileInfo &file : QDir(directory).entryInfoList(QDir::Files, QDir::Name)) {
+            if (!file.fileName().endsWith(".appimage", Qt::CaseInsensitive))
+                continue;
+            if (linked.contains(file.absoluteFilePath()) || linked.contains(file.canonicalFilePath()))
+                continue;
+            Candidate candidate;
+            candidate.name = humanAppImageName(file.fileName());
+            candidate.path = file.absoluteFilePath();
+            candidate.appImagePath = file.absoluteFilePath();
+            candidate.loose = true;
+            candidates << candidate;
         }
     }
     return candidates;
@@ -338,7 +448,7 @@ void Backend::refresh() {
         }
     }
 
-    m_candidates = readCandidates(m_directories);
+    m_candidates = readCandidates(m_directories, m_appImageDirectories);
     m_explicitDone = m_ownedDone = m_infoDone = m_flatpaksDone = false;
     m_explicitText.clear();
     m_ownedText.clear();
@@ -441,6 +551,17 @@ void Backend::scanFinished() {
         app.iconPath = resolveIcon(candidate.iconName, m_icons);
         app.desktopFile = candidate.path;
         app.description = candidate.comment;
+        if (!candidate.appImagePath.isEmpty()) {
+            // An AppImage carries everything it needs: its file is the app,
+            // and its size and version are whatever the file itself reports.
+            app.appImage = true;
+            app.appImagePath = candidate.appImagePath;
+            app.package = QFileInfo(candidate.appImagePath).fileName();
+            app.version = versionFromFileName(app.package);
+            app.size = formatSize(QFileInfo(candidate.appImagePath).size());
+            applications << app;
+            continue;
+        }
         if (!candidate.flatpakId.isEmpty() && flatpakInfo.contains(candidate.flatpakId)) {
             const FlatpakInfo &info = flatpakInfo.value(candidate.flatpakId);
             app.flatpak = true;
@@ -488,9 +609,10 @@ QVariantMap Backend::details(int row) const {
     if (!filtered.isValid())
         return {};
     const Application app = m_model.applicationAt(m_filtered.mapToSource(filtered).row());
-    return {{"name", app.name}, {"package", app.package}, {"source", app.flatpak ? 1 : 0},
+    return {{"name", app.name}, {"package", app.package}, {"source", app.appImage ? 2 : app.flatpak ? 1 : 0},
             {"installation", app.installation}, {"description", app.description}, {"version", app.version},
             {"size", app.size}, {"requiredBy", app.requiredBy}, {"installed", app.installed},
+            {"appImage", app.appImagePath},
             {"iconUrl", app.iconPath.isEmpty() ? QString() : QUrl::fromLocalFile(app.iconPath).toString()}};
 }
 
@@ -504,6 +626,11 @@ void Backend::remove(int row) {
     const Application app = m_model.applicationAt(source.row());
     if (app.package.isEmpty())
         return;
+
+    if (app.appImage) {
+        removeAppImage(app);
+        return;
+    }
 
     QString command;
     QStringList arguments;
@@ -528,4 +655,44 @@ void Backend::remove(int row) {
     setError({});
     setStatus(tr("Removing %1…").arg(app.name));
     m_remove.start(command, arguments);
+}
+
+// An AppImage uninstall is deleting its file, plus the launcher that points
+// at it when that launcher is the user's own. Most AppImages sit in the
+// user's home and delete directly; one that does not (in /opt, say) goes
+// through pkexec like a package removal.
+void Backend::removeAppImage(const Application &app) {
+    if (app.appImagePath.isEmpty()) {
+        setStatus(tr("Could not remove %1").arg(app.name));
+        return;
+    }
+
+    QStringList targets{app.appImagePath};
+    if (!app.desktopFile.isEmpty()
+        && (app.desktopFile.startsWith(QDir::homePath()) || QFileInfo(app.desktopFile).isWritable()))
+        targets << app.desktopFile;
+
+    QStringList failed;
+    for (const QString &target : targets)
+        if (!QFile::remove(target))
+            failed << target;
+
+    if (!QFileInfo::exists(app.appImagePath)) {
+        m_announce = tr("Removed %1").arg(app.name);
+        setError({});
+        refresh();
+        return;
+    }
+    if (m_pkexec.isEmpty()) {
+        setStatus(tr("Could not remove %1").arg(app.name));
+        setError(tr("Cannot find pkexec"));
+        return;
+    }
+
+    m_removingName = app.name;
+    m_removing = true;
+    m_locker = std::make_unique<QEventLoopLocker>();
+    setError({});
+    setStatus(tr("Removing %1…").arg(app.name));
+    m_remove.start(m_pkexec, QStringList{"rm", "-f"} << failed);
 }

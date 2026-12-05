@@ -2,9 +2,9 @@
 
 ![Purge listing installed graphical applications](docs/screenshot.png)
 
-Purge lists the graphical applications installed on your Omarchy machine and removes the one you pick. It finds apps from their desktop launchers: native Arch packages that are explicitly installed and Flatpaks. Nothing is uninstalled until you confirm it in the window.
+Purge lists the graphical applications installed on your Omarchy machine and removes the one you pick. It finds apps from their desktop launchers: native Arch packages that are explicitly installed, Flatpaks, and AppImages — both launched ones and loose files in your Applications, AppImages and Downloads folders. Nothing is uninstalled until you confirm it in the window.
 
-Arch packages are removed with `pacman -Rns` and system Flatpaks with `flatpak uninstall`, both through `pkexec` so Polkit asks for permission. User Flatpaks are removed directly. Packages installed only as dependencies of what you remove go too; packages other apps still need stay.
+Arch packages are removed with `pacman -Rns` and system Flatpaks with `flatpak uninstall`, both through `pkexec` so Polkit asks for permission. User Flatpaks are removed directly. An AppImage is removed by deleting its file, and its launcher too when that launcher is your own; when the file is not yours to delete, that also goes through `pkexec`. Packages installed only as dependencies of what you remove go too; packages other apps still need stay.
 
 ## Shortcuts
 
