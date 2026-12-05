@@ -247,6 +247,16 @@ QString readFlatpakRefName(const QString &path) {
     return {};
 }
 
+qint64 dirSize(const QString &path) {
+    qint64 total = 0;
+    QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        total += it.fileInfo().size();
+    }
+    return total;
+}
+
 QString cleanSize(const QString &size) {
     // Flatpak reports sizes with a non-breaking space before the unit.
     return QString(size).replace(QChar(0xA0), ' ').trimmed();
@@ -393,6 +403,14 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
         if (m_installing.type >= 0)
             finishInstall(false, m_install.errorString());
     });
+    connect(&m_install, &QProcess::readyReadStandardOutput, this, [this] {
+        appendInstallLog(QString::fromUtf8(m_install.readAllStandardOutput()));
+    });
+    connect(&m_install, &QProcess::readyReadStandardError, this, [this] {
+        appendInstallLog(QString::fromUtf8(m_install.readAllStandardError()));
+    });
+    m_progressTimer.setInterval(200);
+    connect(&m_progressTimer, &QTimer::timeout, this, [this] { updateInstallProgress(); });
     refresh();
 }
 
@@ -404,6 +422,7 @@ Backend::~Backend() {
     disconnect(&m_remove);
     disconnect(&m_list);
     disconnect(&m_install);
+    m_progressTimer.stop();
     for (QProcess *process : {&m_explicit, &m_owned, &m_info, &m_flatpaks, &m_remove, &m_list, &m_install})
         if (process->state() != QProcess::NotRunning) {
             process->kill();
@@ -900,8 +919,73 @@ void Backend::pickInstallFile() {
 }
 
 void Backend::cancelInstall() {
-    if (m_installing.type < 0)
-        clearPending();
+    if (m_installing.type >= 0) {
+        // Killing the process lands in the failure path, whose cleanup
+        // removes whatever the half-finished install left behind.
+        m_installCancelled = true;
+        m_install.kill();
+        return;
+    }
+    clearPending();
+}
+
+void Backend::dismissInstallResult() {
+    if (m_installing.type >= 0)
+        return;
+    m_installFailed = false;
+    if (!m_installLog.isEmpty()) {
+        m_installLog.clear();
+        emit installLogChanged();
+    }
+    setInstallProgress(-1);
+    emit installingChanged();
+}
+
+void Backend::setInstallProgress(double progress) {
+    if (progress == m_installProgress)
+        return;
+    m_installProgress = progress;
+    emit installProgressChanged();
+}
+
+void Backend::appendInstallLog(const QString &text) {
+    if (text.isEmpty())
+        return;
+    if (m_installing.type == 1) {
+        static const QRegularExpression percent(R"re((\d{1,3})%)re");
+        auto matches = percent.globalMatch(text);
+        int value = -1;
+        while (matches.hasNext())
+            value = matches.next().captured(1).toInt();
+        if (value >= 0)
+            setInstallProgress(std::min(value, 100) / 100.0);
+    }
+    QStringList lines = m_installLog.isEmpty() ? QStringList{} : m_installLog.split('\n');
+    // Carriage returns are progress rewrites in place; each becomes a line
+    // of its own in the log, capped so a chatty installer cannot balloon it.
+    const QString normalized = QString(text).replace('\r', '\n');
+    for (const QString &line : normalized.split('\n')) {
+        if (line.isEmpty() || (!lines.isEmpty() && lines.last() == line))
+            continue;
+        lines << line;
+    }
+    while (lines.size() > 60)
+        lines.removeFirst();
+    const QString joined = lines.join('\n');
+    if (joined != m_installLog) {
+        m_installLog = joined;
+        emit installLogChanged();
+    }
+}
+
+void Backend::updateInstallProgress() {
+    if (m_installing.type == 0 && m_installing.sizeBytes > 0) {
+        const QFileInfo destination(m_installing.destination);
+        if (destination.exists())
+            setInstallProgress(std::min(1.0, destination.size() / static_cast<double>(m_installing.sizeBytes)));
+    } else if (m_installing.type == 2 && m_installing.totalBytes > 0) {
+        setInstallProgress(std::min(1.0, dirSize(m_installing.destination) / static_cast<double>(m_installing.totalBytes)));
+    }
 }
 
 void Backend::prepareInstall(const QString &path) {
@@ -921,6 +1005,7 @@ void Backend::prepareInstall(const QString &path) {
     PendingInstall pending;
     pending.path = info.absoluteFilePath();
     pending.size = formatSize(info.size());
+    pending.sizeBytes = info.size();
     const QString lower = fileName.toLower();
 
     if (lower.endsWith(".appimage")) {
@@ -1024,9 +1109,17 @@ void Backend::onListFinished(int code, QProcess::ExitStatus exit) {
 
     QStringList linkTargets;
     if (!zip) {
-        for (const QString &line : output.split('\n', Qt::SkipEmptyParts))
+        // The detailed listing doubles as the progress denominator: the
+        // size column (fourth field) sums to everything extraction writes.
+        qint64 total = 0;
+        for (const QString &line : output.split('\n', Qt::SkipEmptyParts)) {
             if (line.contains(" -> "))
                 linkTargets << line.section(" -> ", 1, 1).trimmed();
+            const QStringList fields = line.split(' ', Qt::SkipEmptyParts);
+            if (fields.size() > 3)
+                total += fields[3].toLongLong();
+        }
+        m_preparing.totalBytes = total;
     } else {
         m_listEntries = output.split('\n', Qt::SkipEmptyParts);
         for (QString &entry : m_listEntries)
@@ -1050,6 +1143,19 @@ void Backend::install() {
         return;
     m_installing = m_pending;
     clearPending();
+
+    m_installFailed = false;
+    m_installCancelled = false;
+    if (!m_installLog.isEmpty()) {
+        m_installLog.clear();
+        emit installLogChanged();
+    }
+    const bool measurable = (m_installing.type == 0 && m_installing.sizeBytes > 0)
+                            || (m_installing.type == 2 && m_installing.totalBytes > 0);
+    setInstallProgress(measurable ? 0 : -1);
+    if (measurable)
+        m_progressTimer.start();
+    emit installingChanged();
 
     setError({});
     setBusy(true);
@@ -1100,9 +1206,13 @@ void Backend::onInstallProcessFinished(int code, QProcess::ExitStatus exit) {
     if (m_installing.type < 0)
         return;
     const bool ok = code == 0 && exit == QProcess::NormalExit;
-    QString detail = QString::fromUtf8(m_install.readAllStandardError()).trimmed();
+    const QString outText = QString::fromUtf8(m_install.readAllStandardOutput());
+    const QString errText = QString::fromUtf8(m_install.readAllStandardError());
+    appendInstallLog(outText);
+    appendInstallLog(errText);
+    QString detail = errText.trimmed();
     if (detail.isEmpty())
-        detail = QString::fromUtf8(m_install.readAllStandardOutput()).trimmed();
+        detail = outText.trimmed();
     if (detail.isEmpty())
         detail = m_install.errorString();
 
@@ -1140,14 +1250,27 @@ void Backend::onInstallProcessFinished(int code, QProcess::ExitStatus exit) {
 
 void Backend::finishInstall(bool success, const QString &detail, bool withLauncher) {
     const QString name = m_installing.name;
+    const bool cancelled = m_installCancelled && !success;
     m_installing = PendingInstall{};
+    m_installCancelled = false;
+    m_progressTimer.stop();
     m_locker.reset();
     setBusy(false);
+    // A failure keeps the popup open with its log; success and cancel
+    // close it (the window reacts to installingChanged).
+    m_installFailed = !success && !cancelled;
+    setInstallProgress(success ? 1.0 : cancelled ? -1.0 : m_installProgress);
+    emit installingChanged();
     if (success) {
         setError({});
         refresh();
         // After the refresh: see the removal handler in the constructor.
         m_announce = withLauncher ? tr("Installed %1").arg(name) : tr("Installed %1 without a launcher").arg(name);
+    } else if (cancelled) {
+        // No refresh: the partial install was cleaned up by the failure
+        // path, and the list did not change.
+        setStatus(tr("Install cancelled"));
+        setError({});
     } else {
         // No refresh: the list did not change, and a refresh would
         // overwrite the failure this status line is showing.

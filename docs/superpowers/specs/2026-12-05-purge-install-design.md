@@ -98,6 +98,15 @@ for the confirm sheet, and install runs
 branch and origin remote itself. If the origin remote is not configured,
 Flatpak's own error is what the window shows.
 
+### Progress popup
+
+The confirm popup stays open while installing: a progress bar (file
+size copied for AppImages, extracted bytes against the tar listing
+total for archives, parsed percentages for Flatpak, indeterminate
+otherwise), the installer's live output, and Cancel, which kills the
+process and runs the same cleanup as a failure. Success and cancel
+close the popup; failure leaves it open on the log.
+
 ## Non-goals
 
 No URLs or remote repositories (local files only). No system Flatpaks.

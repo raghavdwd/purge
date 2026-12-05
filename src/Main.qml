@@ -22,6 +22,7 @@ ApplicationWindow {
     // This is an app you type into, so the bare keys stay free while searching.
     readonly property bool typing: search.activeFocus || confirm.opened || help.opened || installDialog.opened
     property bool dragging: false
+    property bool installWasRunning: false
     readonly property bool hasSelection: list.currentIndex >= 0 && list.count > 0
     // The model can change while the row stays selected, so details follow its
     // revision too, not only the selection.
@@ -69,10 +70,18 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !confirm.opened && !help.opened
+        enabled: !confirm.opened && !help.opened && !installDialog.opened
         onActivated: {
             search.text = ""
             list.forceActiveFocus()
+        }
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: installDialog.opened && !backend.installing
+        onActivated: {
+            backend.cancelInstall()
+            installDialog.close()
         }
     }
     Shortcut { sequence: "Up"; enabled: !win.typing && list.count > 0; onActivated: list.decrementCurrentIndex() }
@@ -517,6 +526,18 @@ ApplicationWindow {
             if (backend.installPending)
                 installDialog.open()
         }
+        // Success and cancel close the popup; failure leaves it open on
+        // the log so the installer’s own words can be read.
+        function onInstallingChanged() {
+            if (backend.installing) {
+                win.installWasRunning = true
+                if (!installDialog.opened)
+                    installDialog.open()
+            } else if (win.installWasRunning && !backend.installFailed) {
+                win.installWasRunning = false
+                installDialog.close()
+            }
+        }
     }
 
     // Asking before anything is removed; Escape and Cancel lose nothing.
@@ -640,6 +661,14 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
+        // While an install runs, Escape must not strand it behind a
+        // closed popup; the Cancel button is the way out.
+        closePolicy: Popup.NoAutoClose
+        onClosed: {
+            win.installWasRunning = false
+            if (backend.installFailed)
+                backend.dismissInstallResult()
+        }
         padding: 24
         background: Rectangle {
             color: theme.background
@@ -651,6 +680,11 @@ ApplicationWindow {
             implicitWidth: 460
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
+
+            ColumnLayout {
+                id: confirmSection
+                visible: !backend.installing && !backend.installFailed
+                spacing: 14
 
             RowLayout {
                 Layout.fillWidth: true
@@ -774,16 +808,93 @@ ApplicationWindow {
                     highlighted: true
                     focusPolicy: Qt.NoFocus
                     Material.roundedScale: theme.radius
-                    onClicked: {
-                        installDialog.close()
-                        backend.install()
-                    }
+                    onClicked: backend.install()
                     contentItem: Label {
                         text: confirmInstallButton.text
                         font: confirmInstallButton.font
                         color: theme.accentForeground
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+            }
+
+            ColumnLayout {
+                visible: backend.installing || backend.installFailed
+                spacing: 12
+
+                Label {
+                    objectName: "installStatus"
+                    Layout.fillWidth: true
+                    text: backend.status
+                    color: theme.foreground
+                    font.pixelSize: 18
+                    font.bold: true
+                    horizontalAlignment: Text.AlignLeft
+                    wrapMode: Text.Wrap
+                }
+                ProgressBar {
+                    objectName: "installProgressBar"
+                    Layout.fillWidth: true
+                    value: backend.installProgress >= 0 ? backend.installProgress : 0
+                    indeterminate: backend.installProgress < 0
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 170
+                    radius: Math.min(4, theme.radius)
+                    color: "transparent"
+                    border.color: theme.colors.selection
+                    Flickable {
+                        id: logFlick
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        clip: true
+                        contentHeight: logText.paintedHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        Text {
+                            id: logText
+                            width: logFlick.width
+                            text: backend.installLog
+                            wrapMode: Text.Wrap
+                            font.pixelSize: 12
+                            color: theme.foreground
+                            opacity: 0.8
+                            onPaintedHeightChanged: logFlick.contentY = Math.max(0, logFlick.contentHeight - logFlick.height)
+                        }
+                    }
+                }
+                RowLayout {
+                    Layout.alignment: Qt.AlignRight
+                    spacing: 8
+                    Button {
+                        objectName: "cancelRunningInstall"
+                        text: qsTr("Cancel")
+                        visible: backend.installing
+                        focusPolicy: Qt.NoFocus
+                        Material.roundedScale: theme.radius
+                        onClicked: backend.cancelInstall()
+                    }
+                    Button {
+                        id: closeInstallButton
+                        objectName: "closeInstall"
+                        visible: backend.installFailed
+                        text: qsTr("Close")
+                        highlighted: true
+                        focusPolicy: Qt.NoFocus
+                        Material.roundedScale: theme.radius
+                        onClicked: {
+                            installDialog.close()
+                            backend.dismissInstallResult()
+                        }
+                        contentItem: Label {
+                            text: closeInstallButton.text
+                            font: closeInstallButton.font
+                            color: theme.accentForeground
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
                 }
             }

@@ -478,6 +478,29 @@ private slots:
         QTRY_COMPARE(backend.status(), QString("Installed com.example.Widget"));
     }
 
+    void installReportsProgressAndCancels() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString bundle = dir.path() + "/com.example.Widget.flatpak";
+        QVERIFY(write(bundle, "fake-bundle-bytes"));
+        const QString slowFlatpak = fakeTool(dir.path(), "slowflatpak", R"(#!/bin/bash
+if [ "$1" = "list" ]; then exit 0; fi
+printf 'Installing 45%%\n'; sleep 3; printf 'Installing 90%%\n'; sleep 3; exit 0
+)");
+        Backend backend(apps, fakePacman(dir.path()), slowFlatpak, fakePkexec(dir.path()),
+                        QString(), dir.path() + "/Applications");
+        backend.prepareInstall(bundle);
+        QVERIFY(backend.installPending());
+        backend.install();
+        QVERIFY(backend.installing());
+        QTRY_VERIFY(backend.installProgress() > 0.4);
+        QVERIFY(backend.installLog().contains("45%"));
+        backend.cancelInstall();
+        QTRY_VERIFY(!backend.installing());
+        QVERIFY(!backend.installFailed());
+        QCOMPARE(backend.status(), QString("Install cancelled"));
+    }
+
     void archiveInstallsAndLaunchesFromItsDesktopEntry() {
         QTemporaryDir dir;
         const QString apps = setupApps(dir.path());
@@ -904,6 +927,8 @@ exit 1
         QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
         QTRY_COMPARE(backend.status(), QString("Installed CoolApp"));
         QVERIFY(QFileInfo::exists(images + "/CoolApp-x86_64.AppImage"));
+        // Success closes the install popup again by itself.
+        QTRY_VERIFY(!dialog->property("opened").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

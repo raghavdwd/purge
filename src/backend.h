@@ -5,6 +5,7 @@
 #include <QProcess>
 #include <QSortFilterProxyModel>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantMap>
 #include <QVector>
 
@@ -79,6 +80,10 @@ class Backend : public QObject {
     Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
     Q_PROPERTY(QVariantMap pendingInstall READ pendingInstall NOTIFY pendingInstallChanged)
     Q_PROPERTY(bool installPending READ installPending NOTIFY pendingInstallChanged)
+    Q_PROPERTY(bool installing READ installing NOTIFY installingChanged)
+    Q_PROPERTY(bool installFailed READ installFailed NOTIFY installingChanged)
+    Q_PROPERTY(double installProgress READ installProgress NOTIFY installProgressChanged)
+    Q_PROPERTY(QString installLog READ installLog NOTIFY installLogChanged)
 
 public:
     // A launcher found on disk, before anything is known about its owner.
@@ -112,6 +117,8 @@ public:
         QString size;
         QString destination;
         bool replace = false;
+        qint64 sizeBytes = 0;
+        qint64 totalBytes = 0;
     };
 
     explicit Backend(const QString &desktopDirectories = {}, const QString &pacman = {},
@@ -130,6 +137,10 @@ public:
     int revision() const { return m_revision; }
     QVariantMap pendingInstall() const;
     bool installPending() const { return m_hasPending; }
+    bool installing() const { return m_installing.type >= 0; }
+    bool installFailed() const { return m_installFailed; }
+    double installProgress() const { return m_installProgress; }
+    QString installLog() const { return m_installLog; }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void remove(int row);
@@ -137,6 +148,7 @@ public:
     Q_INVOKABLE void pickInstallFile();
     Q_INVOKABLE void prepareInstall(const QString &path);
     Q_INVOKABLE void cancelInstall();
+    Q_INVOKABLE void dismissInstallResult();
     Q_INVOKABLE void install();
 
     static QHash<QString, Info> parsePacmanInfo(const QString &text);
@@ -149,6 +161,9 @@ signals:
     void busyChanged();
     void revisionChanged();
     void pendingInstallChanged();
+    void installingChanged();
+    void installProgressChanged();
+    void installLogChanged();
 
 private:
     void scanFinished();
@@ -162,6 +177,9 @@ private:
     void clearPending();
     void finishInstall(bool success, const QString &detail, bool withLauncher = true);
     void onInstallProcessFinished(int code, QProcess::ExitStatus exit);
+    void appendInstallLog(const QString &text);
+    void setInstallProgress(double progress);
+    void updateInstallProgress();
     void onListFinished(int code, QProcess::ExitStatus exit);
     bool writeLauncher(const QString &slug, const QString &name, const QString &executable,
                        const QString &icon, const QString &comment);
@@ -195,6 +213,7 @@ private:
     QProcess m_remove;
     QProcess m_list;
     QProcess m_install;
+    QTimer m_progressTimer;
     std::unique_ptr<QEventLoopLocker> m_locker;
     QVector<Candidate> m_candidates;
     QString m_explicitText;
@@ -206,6 +225,10 @@ private:
     QString m_error;
     QString m_removingName;
     QString m_announce;
+    QString m_installLog;
+    double m_installProgress = -1;
+    bool m_installFailed = false;
+    bool m_installCancelled = false;
     PendingInstall m_pending;
     PendingInstall m_preparing;
     PendingInstall m_installing;
