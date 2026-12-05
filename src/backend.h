@@ -10,6 +10,8 @@
 
 #include <memory>
 
+#include "filepicker.h"
+
 class QEventLoopLocker;
 
 // One installed application, with the package or Flatpak that owns its launcher
@@ -24,10 +26,12 @@ struct Application {
     QString requiredBy;
     QString installed;
     QString appImagePath;
+    QString archivePath;
     QString package;
     QString installation;
     bool flatpak = false;
     bool appImage = false;
+    bool archive = false;
 };
 
 // The list QML sees. A value the window displays is a role with a notify, not
@@ -62,9 +66,9 @@ private:
     QVector<Application> m_applications;
 };
 
-// Finds the graphical applications on the machine and removes the one picked
-// in the window. Commands are injectable so tests use fakes, never the real
-// package manager.
+// Finds the graphical applications on the machine, removes the one picked
+// in the window, and installs the file the user picks or drops. Commands
+// are injectable so tests use fakes, never the real package manager.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QAbstractItemModel *apps READ apps CONSTANT)
@@ -73,6 +77,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
+    Q_PROPERTY(QVariantMap pendingInstall READ pendingInstall NOTIFY pendingInstallChanged)
+    Q_PROPERTY(bool installPending READ installPending NOTIFY pendingInstallChanged)
 
 public:
     // A launcher found on disk, before anything is known about its owner.
@@ -83,6 +89,7 @@ public:
         QString path;
         QString flatpakId;
         QString appImagePath;
+        QString executablePath;
         bool loose = false;
     };
 
@@ -95,10 +102,23 @@ public:
         QString installed;
     };
 
+    // A file examined and ready for the confirm sheet, before anything is
+    // copied or unpacked. Type: 0 AppImage, 1 Flatpak bundle, 2 archive.
+    struct PendingInstall {
+        QString path;
+        int type = -1;
+        QString name;
+        QString slug;
+        QString size;
+        QString destination;
+        bool replace = false;
+    };
+
     explicit Backend(const QString &desktopDirectories = {}, const QString &pacman = {},
                      const QString &flatpak = {}, const QString &pkexec = {},
                      const QString &iconDirectories = {}, const QString &appImageDirectories = {},
-                     QObject *parent = nullptr);
+                     FilePicker *picker = nullptr, const QString &tar = {}, const QString &unzip = {},
+                     const QString &cp = {}, const QString &archiveDirectory = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QAbstractItemModel *apps() { return &m_filtered; }
@@ -108,12 +128,19 @@ public:
     QString error() const { return m_error; }
     bool busy() const { return m_busy; }
     int revision() const { return m_revision; }
+    QVariantMap pendingInstall() const;
+    bool installPending() const { return m_hasPending; }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void remove(int row);
     Q_INVOKABLE QVariantMap details(int row) const;
+    Q_INVOKABLE void pickInstallFile();
+    Q_INVOKABLE void prepareInstall(const QString &path);
+    Q_INVOKABLE void cancelInstall();
+    Q_INVOKABLE void install();
 
     static QHash<QString, Info> parsePacmanInfo(const QString &text);
+    static QString slugify(const QString &name);
 
 signals:
     void queryChanged();
@@ -121,14 +148,24 @@ signals:
     void errorChanged();
     void busyChanged();
     void revisionChanged();
+    void pendingInstallChanged();
 
 private:
     void scanFinished();
-    void removeAppImage(const Application &app);
     void countFinished(QProcess *process, QString *target, bool *done, int generation);
+    void removeAppImage(const Application &app);
+    void removeArchive(const Application &app);
     void setStatus(const QString &status);
     void setError(const QString &error);
     void setBusy(bool busy);
+    void setPending(const PendingInstall &pending);
+    void clearPending();
+    void finishInstall(bool success, const QString &detail, bool withLauncher = true);
+    void onInstallProcessFinished(int code, QProcess::ExitStatus exit);
+    void onListFinished(int code, QProcess::ExitStatus exit);
+    bool writeLauncher(const QString &slug, const QString &name, const QString &executable,
+                       const QString &icon, const QString &comment);
+    bool buildArchiveLauncher(const QString &destination);
     static QStringList desktopDirectories();
     static QStringList iconDirectories();
     static QStringList defaultAppImageDirectories();
@@ -140,9 +177,15 @@ private:
     QString m_pacman;
     QString m_flatpak;
     QString m_pkexec;
+    QString m_tar;
+    QString m_unzip;
+    QString m_cp;
     QStringList m_directories;
     QStringList m_icons;
     QStringList m_appImageDirectories;
+    QString m_appsDirectory;
+    QString m_archiveRoot;
+    FilePicker *m_picker = nullptr;
     ApplicationModel m_model;
     QSortFilterProxyModel m_filtered;
     QProcess m_explicit;
@@ -150,6 +193,8 @@ private:
     QProcess m_info;
     QProcess m_flatpaks;
     QProcess m_remove;
+    QProcess m_list;
+    QProcess m_install;
     std::unique_ptr<QEventLoopLocker> m_locker;
     QVector<Candidate> m_candidates;
     QString m_explicitText;
@@ -161,7 +206,13 @@ private:
     QString m_error;
     QString m_removingName;
     QString m_announce;
-    int m_pending = 0;
+    PendingInstall m_pending;
+    PendingInstall m_preparing;
+    PendingInstall m_installing;
+    bool m_hasPending = false;
+    QStringList m_listEntries;
+    int m_listStage = 0;
+    int m_scanPending = 0;
     int m_generation = 0;
     int m_revision = 0;
     bool m_explicitDone = false;

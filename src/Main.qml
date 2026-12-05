@@ -20,7 +20,8 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // This is an app you type into, so the bare keys stay free while searching.
-    readonly property bool typing: search.activeFocus || confirm.opened || help.opened
+    readonly property bool typing: search.activeFocus || confirm.opened || help.opened || installDialog.opened
+    property bool dragging: false
     readonly property bool hasSelection: list.currentIndex >= 0 && list.count > 0
     // The model can change while the row stays selected, so details follow its
     // revision too, not only the selection.
@@ -41,7 +42,10 @@ ApplicationWindow {
         add(qsTr("Installed size"), win.current.size)
         add(qsTr("Installed"), win.current.installed)
         add(qsTr("Package"), win.current.package)
-        if (win.current.source === 2) {
+        if (win.current.source === 3) {
+            add(qsTr("Source"), qsTr("Archive"))
+            add(qsTr("File"), win.current.archiveDir)
+        } else if (win.current.source === 2) {
             add(qsTr("Source"), qsTr("AppImage"))
             add(qsTr("File"), win.current.appImage)
         } else if (win.current.source === 1) {
@@ -58,6 +62,11 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
     Shortcut { sequence: "Ctrl+R"; enabled: !win.typing; onActivated: backend.refresh() }
+    Shortcut {
+        sequence: "Ctrl+I"
+        enabled: !confirm.opened && !help.opened && !installDialog.opened
+        onActivated: backend.pickInstallFile()
+    }
     Shortcut {
         sequence: "Escape"
         enabled: !confirm.opened && !help.opened
@@ -117,6 +126,13 @@ ApplicationWindow {
                     focusPolicy: Qt.NoFocus
                     Material.roundedScale: theme.radius
                     onClicked: search.text = ""
+                }
+                Button {
+                    objectName: "installButton"
+                    text: qsTr("Install…")
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: backend.pickInstallFile()
                 }
                 Button {
                     objectName: "refreshButton"
@@ -235,7 +251,7 @@ ApplicationWindow {
                                     }
                                     Label {
                                         Layout.fillWidth: true
-                                        text: source === 0 ? qsTr("Arch package") : source === 1 ? qsTr("Flatpak") : qsTr("AppImage")
+                                        text: source === 0 ? qsTr("Arch package") : source === 1 ? qsTr("Flatpak") : source === 2 ? qsTr("AppImage") : qsTr("Archive")
                                         color: theme.colors.muted || theme.foreground
                                         font.pixelSize: 12
                                         horizontalAlignment: Text.AlignLeft
@@ -342,7 +358,7 @@ ApplicationWindow {
                             Label {
                                 objectName: "detailSource"
                                 Layout.fillWidth: true
-                                text: win.current && win.current.source === 0 ? qsTr("Arch package") : win.current && win.current.source === 1 ? qsTr("Flatpak") : qsTr("AppImage")
+                                text: win.current && win.current.source === 0 ? qsTr("Arch package") : win.current && win.current.source === 1 ? qsTr("Flatpak") : win.current && win.current.source === 2 ? qsTr("AppImage") : qsTr("Archive")
                                 color: theme.accent
                                 font.pixelSize: 14
                                 horizontalAlignment: Text.AlignLeft
@@ -458,11 +474,48 @@ ApplicationWindow {
                 }
                 Item { Layout.fillWidth: true }
                 Label {
-                    text: qsTr("Return to remove · Ctrl+R refresh · F1 shortcuts")
+                    text: qsTr("Return remove · Ctrl+I install · F1 shortcuts")
                     color: theme.colors.muted || theme.foreground
                     font.pixelSize: 12
                 }
             }
+        }
+
+        // Dropping a file onto the window installs it, through the same
+        // confirm sheet the file picker uses.
+        DropArea {
+            anchors.fill: parent
+            keys: ["text/uri-list"]
+            onEntered: win.dragging = true
+            onExited: win.dragging = false
+            onDropped: (drag) => {
+                win.dragging = false
+                backend.prepareInstall(drag.urls.length === 1 ? drag.urls[0].toLocalFile() : "")
+            }
+        }
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: 10
+            visible: win.dragging
+            color: Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.88)
+            border.color: theme.accent
+            border.width: 2
+            radius: theme.radius
+            Label {
+                anchors.centerIn: parent
+                text: qsTr("Drop to install")
+                color: theme.foreground
+                font.pixelSize: 24
+                font.bold: true
+            }
+        }
+    }
+
+    Connections {
+        target: backend
+        function onPendingInstallChanged() {
+            if (backend.installPending)
+                installDialog.open()
         }
     }
 
@@ -529,8 +582,9 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: win.current && win.current.source === 2
-                      ? qsTr("This deletes %1 from this computer. This cannot be undone.").arg(win.current.package)
+                text: win.current && (win.current.source === 2 || win.current.source === 3)
+                      ? qsTr("This deletes %1 from this computer. This cannot be undone.")
+                        .arg(win.current.source === 3 ? win.current.name : win.current.package)
                       : qsTr("This uninstalls %1 and any packages only it needs. This cannot be undone.")
                         .arg(win.current ? win.current.package : "")
                 wrapMode: Text.Wrap
@@ -579,6 +633,163 @@ ApplicationWindow {
         }
     }
 
+    // What will be installed, decided before any file is touched.
+    Popup {
+        id: installDialog
+        objectName: "installDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        ColumnLayout {
+            spacing: 14
+            implicitWidth: 460
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 16
+
+                Rectangle {
+                    Layout.preferredWidth: 52
+                    Layout.preferredHeight: 52
+                    radius: Math.min(12, theme.radius)
+                    color: theme.accent
+                    Label {
+                        anchors.centerIn: parent
+                        text: (backend.pendingInstall.name || "").charAt(0).toUpperCase()
+                        color: theme.accentForeground
+                        font.pixelSize: 24
+                        font.bold: true
+                    }
+                }
+
+                Label {
+                    objectName: "installTitle"
+                    Layout.fillWidth: true
+                    text: qsTr("Install %1?").arg(backend.pendingInstall.name || "")
+                    color: theme.foreground
+                    font.pixelSize: 20
+                    font.bold: true
+                    horizontalAlignment: Text.AlignLeft
+                    wrapMode: Text.Wrap
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 16
+                    Label {
+                        Layout.preferredWidth: 110
+                        text: qsTr("Format")
+                        color: theme.foreground
+                        opacity: 0.55
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignLeft
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: backend.pendingInstall.type === 0 ? qsTr("AppImage") : backend.pendingInstall.type === 1 ? qsTr("Flatpak") : qsTr("Archive")
+                        color: theme.foreground
+                        font.pixelSize: 14
+                        horizontalAlignment: Text.AlignLeft
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 16
+                    visible: (backend.pendingInstall.size || "") !== ""
+                    Label {
+                        Layout.preferredWidth: 110
+                        text: qsTr("Installed size")
+                        color: theme.foreground
+                        opacity: 0.55
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignLeft
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: backend.pendingInstall.size || ""
+                        color: theme.foreground
+                        font.pixelSize: 14
+                        horizontalAlignment: Text.AlignLeft
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 16
+                    Label {
+                        Layout.preferredWidth: 110
+                        text: qsTr("Destination")
+                        color: theme.foreground
+                        opacity: 0.55
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignLeft
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: backend.pendingInstall.type === 1 ? qsTr("Flatpak user installation") : backend.pendingInstall.destination || ""
+                        color: theme.foreground
+                        font.pixelSize: 14
+                        horizontalAlignment: Text.AlignLeft
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: backend.pendingInstall.replace === true
+                text: qsTr("It will replace the app already installed there.")
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignLeft
+                color: theme.colors.muted || theme.foreground
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+                Button {
+                    objectName: "cancelInstall"
+                    text: qsTr("Cancel")
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: {
+                        backend.cancelInstall()
+                        installDialog.close()
+                    }
+                }
+                Button {
+                    id: confirmInstallButton
+                    objectName: "confirmInstall"
+                    text: qsTr("Install")
+                    highlighted: true
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: {
+                        installDialog.close()
+                        backend.install()
+                    }
+                    contentItem: Label {
+                        text: confirmInstallButton.text
+                        font: confirmInstallButton.font
+                        color: theme.accentForeground
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -608,6 +819,7 @@ ApplicationWindow {
                     { keys: "F1 / Ctrl+?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Ctrl+Q", action: qsTr("Quit") },
                     { keys: "Ctrl+R", action: qsTr("Refresh the list") },
+                    { keys: "Ctrl+I", action: qsTr("Install a file") },
                     { keys: "Up / Down", action: qsTr("Move the selection") },
                     { keys: "Return / Delete", action: qsTr("Remove the selected app") }
                 ]

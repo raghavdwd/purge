@@ -79,11 +79,20 @@ QString fakePacman(const QString &directory) {
     return command;
 }
 
+QString fakeTool(const QString &directory, const QString &name, const QString &script) {
+    const QString command = directory + "/" + name;
+    write(command, script);
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
+
 QString fakeFlatpak(const QString &directory) {
     const QString command = directory + "/flatpak";
     write(command,
           "#!/bin/bash\n"
           "if [ \"$1\" = \"list\" ]; then cat '" + directory + "/flatpaks.txt'; exit 0; fi\n"
+          "if [ \"$1\" = \"install\" ]; then printf '%s\\n' \"$@\" >> '" + directory
+              + "/flatpak-installed'; exit 0; fi\n"
           "if [ \"$1\" = \"uninstall\" ]; then printf '%s\\n' \"$@\" >> '" + directory
               + "/flatpak-removed'; exit 0; fi\n"
           "exit 1\n");
@@ -97,6 +106,12 @@ QString fakePkexec(const QString &directory) {
     QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     return command;
 }
+
+class FakeFilePicker : public FilePicker {
+public:
+    QString path;
+    void openFile(const QString &) override { emit fileSelected(QUrl::fromLocalFile(path)); }
+};
 
 // Two Arch apps, one system Flatpak, a hidden entry and a launcher owned by a
 // dependency that isn't explicitly installed. Only the first three are shown.
@@ -372,6 +387,131 @@ private slots:
         QVERIFY(called.contains(loose));
         QTRY_COMPARE(backend.status(), QString("Removed T3 Code"));
         QFile::setPermissions(images, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+
+    void prepareClassifiesInstallFiles() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString image = dir.path() + "/CoolApp-x86_64.AppImage";
+        QVERIFY(write(image, "bytes"));
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), dir.path() + "/Applications");
+        backend.prepareInstall(image);
+        QVERIFY(backend.installPending());
+        QCOMPARE(backend.pendingInstall().value("type").toInt(), 0);
+        QCOMPARE(backend.pendingInstall().value("name").toString(), QString("CoolApp"));
+        QCOMPARE(backend.pendingInstall().value("slug").toString(), QString("coolapp"));
+        QVERIFY(backend.pendingInstall().value("destination").toString().endsWith("CoolApp-x86_64.AppImage"));
+        backend.cancelInstall();
+        QVERIFY(!backend.installPending());
+
+        QVERIFY(write(dir.path() + "/notes.txt", "text"));
+        backend.prepareInstall(dir.path() + "/notes.txt");
+        QVERIFY(!backend.installPending());
+        QCOMPARE(backend.error(), QString("Choose an AppImage, Flatpak or archive file"));
+        backend.prepareInstall("");
+        QCOMPARE(backend.error(), QString("Drop one file to install it"));
+    }
+
+    void installAppImageCopiesAndLaunches() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString image = dir.path() + "/CoolApp-x86_64.AppImage";
+        QVERIFY(write(image, "fake-appimage-bytes"));
+        const QString images = dir.path() + "/Applications";
+        const QString cp = fakeTool(dir.path(), "cp", "#!/bin/bash\ncat \"$1\" > \"$2\"\n");
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), images, nullptr, QString(), QString(), cp);
+        backend.prepareInstall(image);
+        QVERIFY(backend.installPending());
+        backend.install();
+        QTRY_COMPARE(backend.status(), QString("Installed CoolApp"));
+        const QString dest = images + "/CoolApp-x86_64.AppImage";
+        QVERIFY(QFileInfo::exists(dest));
+        QVERIFY(QFileInfo(dest).isExecutable());
+        const QString launcher = apps + "/coolapp.desktop";
+        QVERIFY(QFileInfo::exists(launcher));
+        QVERIFY(content(launcher).contains("Name=CoolApp"));
+        QVERIFY(content(launcher).contains("Exec=" + dest));
+        QTRY_COMPARE(backend.apps()->rowCount(), 4);
+    }
+
+    void installFlatpakBundleUsesTheUserInstallation() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString bundle = dir.path() + "/com.example.Widget.flatpak";
+        QVERIFY(write(bundle, "fake-bundle-bytes"));
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), dir.path() + "/Applications");
+        backend.prepareInstall(bundle);
+        QVERIFY(backend.installPending());
+        QCOMPARE(backend.pendingInstall().value("type").toInt(), 1);
+        backend.install();
+        QTRY_VERIFY(lines(dir.filePath("flatpak-installed")) > 0);
+        const QStringList called = content(dir.filePath("flatpak-installed")).split('\n', Qt::SkipEmptyParts);
+        QVERIFY(called.contains("install"));
+        QVERIFY(called.contains("--user"));
+        QVERIFY(called.contains("-y"));
+        QVERIFY(called.contains(bundle));
+        QTRY_COMPARE(backend.status(), QString("Installed com.example.Widget"));
+    }
+
+    void archiveInstallsAndLaunchesFromItsDesktopEntry() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString archiveRoot = dir.path() + "/purge-apps";
+        const QString archive = dir.path() + "/testapp-1.2.3.tar.gz";
+        QVERIFY(write(archive, "fake-archive-bytes"));
+        const QString tar = fakeTool(dir.path(), "tar", R"(#!/bin/bash
+if [ "$1" = "-tf" ]; then printf 'testapp/testapp.desktop\ntestapp/testapp.bin\n'; exit 0; fi
+if [ "$1" = "-tvf" ]; then exit 0; fi
+if [ "$1" = "-xf" ]; then
+  dest=""; prev=""
+  for a in "$@"; do if [ "$prev" = "-C" ]; then dest="$a"; fi; prev="$a"; done
+  mkdir -p "$dest/testapp"
+  printf '[Desktop Entry]\nName=TestApp\nExec=testapp.bin\nIcon=testapp\n' > "$dest/testapp/testapp.desktop"
+  printf 'binary' > "$dest/testapp/testapp.bin"; chmod +x "$dest/testapp/testapp.bin"; exit 0
+fi
+exit 1
+)");
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), dir.path() + "/Applications", nullptr, tar, QString(), QString(), archiveRoot);
+        backend.prepareInstall(archive);
+        QTRY_VERIFY(backend.installPending());
+        QCOMPARE(backend.pendingInstall().value("type").toInt(), 2);
+        QCOMPARE(backend.pendingInstall().value("slug").toString(), QString("testapp"));
+        backend.install();
+        QTRY_COMPARE(backend.status(), QString("Installed testapp"));
+        const QString launcher = apps + "/testapp.desktop";
+        QVERIFY(QFileInfo::exists(launcher));
+        QVERIFY(content(launcher).contains("Name=TestApp"));
+        QVERIFY(content(launcher).contains("Exec=" + archiveRoot + "/testapp/testapp/testapp.bin"));
+        QTRY_COMPARE(backend.apps()->rowCount(), 4);
+        QCOMPARE(backend.apps()->index(3, 0).data(ApplicationModel::SourceRole).toInt(), 3);
+        QCOMPARE(backend.details(3).value("archiveDir").toString(), archiveRoot + "/testapp");
+        backend.remove(3);
+        QTRY_VERIFY(!QDir(archiveRoot + "/testapp").exists());
+        QVERIFY(!QFileInfo::exists(launcher));
+        QTRY_COMPARE(backend.status(), QString("Removed TestApp"));
+    }
+
+    void archiveRejectsUnsafePaths() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString archiveRoot = dir.path() + "/purge-apps";
+        const QString archive = dir.path() + "/evil.tar.gz";
+        QVERIFY(write(archive, "fake-archive-bytes"));
+        const QString tar = fakeTool(dir.path(), "tar", R"(#!/bin/bash
+if [ "$1" = "-tf" ]; then printf '../evil.txt\ntestapp/testapp.bin\n'; exit 0; fi
+if [ "$1" = "-tvf" ]; then exit 0; fi
+exit 1
+)");
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), dir.path() + "/Applications", nullptr, tar, QString(), QString(), archiveRoot);
+        backend.prepareInstall(archive);
+        QTRY_COMPARE(backend.error(), QString("The archive contains unsafe paths"));
+        QVERIFY(!backend.installPending());
+        QVERIFY(!QDir(archiveRoot + "/evil").exists());
     }
 
     void backendFiltersByName() {
@@ -687,6 +827,61 @@ private slots:
         QTRY_VERIFY(help->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowInstallsFromThePicker() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        const QString apps = setupApps(dir.path());
+        const QString images = dir.path() + "/Applications";
+        QVERIFY(QDir().mkpath(images));
+        const QString image = dir.path() + "/CoolApp-x86_64.AppImage";
+        QVERIFY(write(image, "fake-appimage-bytes"));
+        FakeFilePicker picker;
+        picker.path = image;
+        const QString cp = fakeTool(dir.path(), "cp", "#!/bin/bash\ncat \"$1\" > \"$2\"\n");
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), images, &picker, QString(), QString(), cp);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        auto *list = item(window->contentItem(), "list");
+        QVERIFY(list);
+        QTRY_COMPARE(list->property("count").toInt(), 3);
+
+        backend.pickInstallFile();
+        auto *dialog = window->findChild<QObject *>("installDialog");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto *title = popupItem(dialog, "installTitle");
+        QVERIFY(title);
+        QCOMPARE(title->property("text").toString(), QString("Install CoolApp?"));
+
+        auto *confirm = popupItem(dialog, "confirmInstall");
+        QVERIFY(confirm);
+        QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+        QTRY_COMPARE(backend.status(), QString("Installed CoolApp"));
+        QVERIFY(QFileInfo::exists(images + "/CoolApp-x86_64.AppImage"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

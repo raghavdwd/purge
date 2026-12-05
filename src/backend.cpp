@@ -2,6 +2,7 @@
 
 #include <QCollator>
 #include <QDir>
+#include <QDirIterator>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -70,6 +71,12 @@ Backend::Candidate readDesktopFile(const QString &path) {
     candidate.path = path;
     candidate.flatpakId = flatpakId;
     candidate.appImagePath = appImagePath;
+    if (!executable.isEmpty()) {
+        const QString resolved = QDir::isAbsolutePath(executable)
+                                      ? executable
+                                      : QFileInfo(path).absolutePath() + '/' + executable;
+        candidate.executablePath = QFileInfo(resolved).absoluteFilePath();
+    }
     return candidate;
 }
 
@@ -171,6 +178,53 @@ QString versionFromFileName(const QString &fileName) {
     return match.hasMatch() ? match.captured(1) : QString();
 }
 
+// "my-app-1.2.3.tar.gz" becomes "my-app-1.2.3": every archive suffix is
+// packaging, stripped one at a time so ".tar.gz" leaves no stub behind.
+QString archiveBaseName(const QString &fileName) {
+    static const QStringList suffixes{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tar", ".zip"};
+    QString base = fileName;
+    bool stripped = true;
+    while (stripped) {
+        stripped = false;
+        for (const QString &suffix : suffixes) {
+            if (base.endsWith(suffix, Qt::CaseInsensitive)) {
+                base.chop(suffix.size());
+                stripped = true;
+                break;
+            }
+        }
+    }
+    return base;
+}
+
+bool pathEscapes(const QString &path) {
+    if (path.startsWith('/'))
+        return true;
+    return path.split('/').contains("..");
+}
+
+// An archive is safe to unpack when no entry and no link target leaves
+// the directory it is unpacked into.
+bool archiveIsSafe(const QStringList &entries, const QStringList &linkTargets) {
+    for (const QString &entry : entries)
+        if (pathEscapes(entry))
+            return false;
+    for (const QString &target : linkTargets)
+        if (pathEscapes(target))
+            return false;
+    return true;
+}
+
+// Desktop Exec quoting: paths with spaces or shell-ish characters are
+// double-quoted with the spec's escapes.
+QString desktopExec(const QString &executable) {
+    if (!executable.contains(' ') && !executable.contains('"') && !executable.contains('$'))
+        return executable;
+    QString escaped = executable;
+    escaped.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
+    return '"' + escaped + '"';
+}
+
 QString cleanSize(const QString &size) {
     // Flatpak reports sizes with a non-breaking space before the unit.
     return QString(size).replace(QChar(0xA0), ' ').trimmed();
@@ -197,7 +251,7 @@ QVariant ApplicationModel::data(const QModelIndex &index, int role) const {
     case PackageRole:
         return app.package;
     case SourceRole:
-        return app.appImage ? 2 : app.flatpak ? 1 : 0;
+        return app.appImage ? 2 : app.archive ? 3 : app.flatpak ? 1 : 0;
     case InstallationRole:
         return app.installation;
     case DescriptionRole:
@@ -234,11 +288,15 @@ Application ApplicationModel::applicationAt(int row) const {
 
 Backend::Backend(const QString &desktopDirectories, const QString &pacman, const QString &flatpak,
                  const QString &pkexec, const QString &iconDirectories, const QString &appImageDirectories,
-                 QObject *parent)
+                 FilePicker *picker, const QString &tar, const QString &unzip, const QString &cp,
+                 const QString &archiveDirectory, QObject *parent)
     : QObject(parent),
       m_pacman(tool("pacman", pacman)),
       m_flatpak(tool("flatpak", flatpak)),
       m_pkexec(tool("pkexec", pkexec)),
+      m_tar(tool("tar", tar)),
+      m_unzip(tool("unzip", unzip)),
+      m_cp(tool("cp", cp)),
       m_directories(desktopDirectories.isEmpty() ? Backend::desktopDirectories()
                                                   : desktopDirectories.split(':', Qt::SkipEmptyParts)),
       m_icons(iconDirectories.isEmpty() ? Backend::iconDirectories()
@@ -248,7 +306,12 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
       m_appImageDirectories(!appImageDirectories.isEmpty() ? appImageDirectories.split(':', Qt::SkipEmptyParts)
                                                            : desktopDirectories.isEmpty()
                                                                  ? Backend::defaultAppImageDirectories()
-                                                                 : QStringList{}) {
+                                                                 : QStringList{}),
+      m_appsDirectory(appImageDirectories.isEmpty()
+                            ? QDir::homePath() + "/Applications"
+                            : appImageDirectories.split(':', Qt::SkipEmptyParts).first()),
+      m_archiveRoot(archiveDirectory.isEmpty() ? QDir::homePath() + "/.local/share/purge" : archiveDirectory),
+      m_picker(picker) {
     m_filtered.setSourceModel(&m_model);
     m_filtered.setFilterRole(ApplicationModel::NameRole);
     m_filtered.setFilterCaseSensitivity(Qt::CaseInsensitive);
@@ -262,9 +325,11 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
         m_removing = false;
         m_locker.reset();
         if (code == 0 && exit == QProcess::NormalExit) {
-            m_announce = tr("Removed %1").arg(name);
             setError({});
             refresh();
+            // After the refresh, so the scan it may still deliver while
+            // waiting cannot claim the announcement meant for the new one.
+            m_announce = tr("Removed %1").arg(name);
         } else {
             setStatus(tr("Could not remove %1").arg(name));
             setError(error.isEmpty() ? output : error);
@@ -280,6 +345,32 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
         setStatus(tr("Could not remove %1").arg(name));
         setError(m_remove.errorString());
     });
+    if (m_picker) {
+        connect(m_picker, &FilePicker::fileSelected, this, [this](const QUrl &url) {
+            prepareInstall(url.toLocalFile());
+        });
+        connect(m_picker, &FilePicker::failed, this, [this](const QString &message) { setError(message); });
+    }
+    connect(&m_list, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exit) {
+        onListFinished(code, exit);
+    });
+    connect(&m_list, &QProcess::errorOccurred, this, [this] {
+        if (m_preparing.type != 2)
+            return;
+        const QString name = m_preparing.name;
+        m_preparing = PendingInstall{};
+        m_locker.reset();
+        setBusy(false);
+        setStatus(tr("Could not install %1").arg(name));
+        setError(m_list.errorString());
+    });
+    connect(&m_install, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exit) {
+        onInstallProcessFinished(code, exit);
+    });
+    connect(&m_install, &QProcess::errorOccurred, this, [this] {
+        if (m_installing.type >= 0)
+            finishInstall(false, m_install.errorString());
+    });
     refresh();
 }
 
@@ -289,7 +380,9 @@ Backend::~Backend() {
     disconnect(&m_info);
     disconnect(&m_flatpaks);
     disconnect(&m_remove);
-    for (QProcess *process : {&m_explicit, &m_owned, &m_info, &m_flatpaks, &m_remove})
+    disconnect(&m_list);
+    disconnect(&m_install);
+    for (QProcess *process : {&m_explicit, &m_owned, &m_info, &m_flatpaks, &m_remove, &m_list, &m_install})
         if (process->state() != QProcess::NotRunning) {
             process->kill();
             process->waitForFinished(1000);
@@ -467,7 +560,7 @@ void Backend::refresh() {
 
     ++m_generation;
     const int generation = m_generation;
-    m_pending = m_flatpak.isEmpty() ? 2 : 3;
+    m_scanPending = m_flatpak.isEmpty() ? 2 : 3;
 
     // Each query reports once, whichever comes first, and the list is built
     // when the last one is in. None of them blocks the GUI.
@@ -507,11 +600,11 @@ void Backend::countFinished(QProcess *process, QString *target, bool *done, int 
         // query's slot: one more pending, settled when it reports.
         const QStringList packages = target->split('\n', Qt::SkipEmptyParts);
         if (!packages.isEmpty()) {
-            ++m_pending;
+            ++m_scanPending;
             m_info.start(m_pacman, QStringList{"-Qi"} << packages);
         }
     }
-    if (--m_pending == 0)
+    if (--m_scanPending == 0)
         scanFinished();
 }
 
@@ -562,6 +655,18 @@ void Backend::scanFinished() {
             applications << app;
             continue;
         }
+        // An app Purge unpacked from an archive: its launcher runs the
+        // extracted binary, so the install directory is the app.
+        QString archiveSlug;
+        if (!candidate.executablePath.isEmpty() && candidate.executablePath.startsWith(m_archiveRoot + '/'))
+            archiveSlug = candidate.executablePath.mid(m_archiveRoot.size() + 1).section('/', 0, 0);
+        if (!archiveSlug.isEmpty()) {
+            app.archive = true;
+            app.archivePath = m_archiveRoot + '/' + archiveSlug;
+            app.package = archiveSlug;
+            applications << app;
+            continue;
+        }
         if (!candidate.flatpakId.isEmpty() && flatpakInfo.contains(candidate.flatpakId)) {
             const FlatpakInfo &info = flatpakInfo.value(candidate.flatpakId);
             app.flatpak = true;
@@ -609,10 +714,12 @@ QVariantMap Backend::details(int row) const {
     if (!filtered.isValid())
         return {};
     const Application app = m_model.applicationAt(m_filtered.mapToSource(filtered).row());
-    return {{"name", app.name}, {"package", app.package}, {"source", app.appImage ? 2 : app.flatpak ? 1 : 0},
+    return {{"name", app.name},
+            {"package", app.package},
+            {"source", app.appImage ? 2 : app.archive ? 3 : app.flatpak ? 1 : 0},
             {"installation", app.installation}, {"description", app.description}, {"version", app.version},
             {"size", app.size}, {"requiredBy", app.requiredBy}, {"installed", app.installed},
-            {"appImage", app.appImagePath},
+            {"appImage", app.appImagePath}, {"archiveDir", app.archivePath},
             {"iconUrl", app.iconPath.isEmpty() ? QString() : QUrl::fromLocalFile(app.iconPath).toString()}};
 }
 
@@ -629,6 +736,10 @@ void Backend::remove(int row) {
 
     if (app.appImage) {
         removeAppImage(app);
+        return;
+    }
+    if (app.archive) {
+        removeArchive(app);
         return;
     }
 
@@ -678,9 +789,9 @@ void Backend::removeAppImage(const Application &app) {
             failed << target;
 
     if (!QFileInfo::exists(app.appImagePath)) {
-        m_announce = tr("Removed %1").arg(app.name);
         setError({});
         refresh();
+        m_announce = tr("Removed %1").arg(app.name);
         return;
     }
     if (m_pkexec.isEmpty()) {
@@ -695,4 +806,424 @@ void Backend::removeAppImage(const Application &app) {
     setError({});
     setStatus(tr("Removing %1…").arg(app.name));
     m_remove.start(m_pkexec, QStringList{"rm", "-f"} << failed);
+}
+
+// Removing an archive-installed app deletes the directory Purge unpacked
+// it into, plus its launcher when that launcher is the user's own. Most
+// trees delete directly; pkexec is the fallback for what does not.
+void Backend::removeArchive(const Application &app) {
+    if (app.archivePath.isEmpty()) {
+        setStatus(tr("Could not remove %1").arg(app.name));
+        return;
+    }
+
+    QDir(app.archivePath).removeRecursively();
+    if (!app.desktopFile.isEmpty()
+        && (app.desktopFile.startsWith(QDir::homePath()) || QFileInfo(app.desktopFile).isWritable()))
+        QFile::remove(app.desktopFile);
+
+    if (!QDir(app.archivePath).exists()) {
+        setError({});
+        refresh();
+        m_announce = tr("Removed %1").arg(app.name);
+        return;
+    }
+    if (m_pkexec.isEmpty()) {
+        setStatus(tr("Could not remove %1").arg(app.name));
+        setError(tr("Cannot find pkexec"));
+        return;
+    }
+
+    m_removingName = app.name;
+    m_removing = true;
+    m_locker = std::make_unique<QEventLoopLocker>();
+    setError({});
+    setStatus(tr("Removing %1…").arg(app.name));
+    m_remove.start(m_pkexec, {"rm", "-rf", app.archivePath});
+}
+
+QString Backend::slugify(const QString &name) {
+    static const QRegularExpression nonAlphanumeric("[^a-z0-9]+");
+    QString slug = name.toLower().replace(nonAlphanumeric, "-");
+    while (slug.startsWith('-'))
+        slug.remove(0, 1);
+    while (slug.endsWith('-'))
+        slug.chop(1);
+    return slug.isEmpty() ? "app" : slug;
+}
+
+QVariantMap Backend::pendingInstall() const {
+    if (!m_hasPending)
+        return {};
+    return {{"path", m_pending.path}, {"type", m_pending.type}, {"name", m_pending.name},
+            {"slug", m_pending.slug}, {"size", m_pending.size}, {"destination", m_pending.destination},
+            {"replace", m_pending.replace}};
+}
+
+void Backend::setPending(const PendingInstall &pending) {
+    m_pending = pending;
+    m_hasPending = true;
+    emit pendingInstallChanged();
+}
+
+void Backend::clearPending() {
+    m_pending = PendingInstall{};
+    m_hasPending = false;
+    emit pendingInstallChanged();
+}
+
+void Backend::pickInstallFile() {
+    if (m_picker)
+        m_picker->openFile(tr("Install a file"));
+}
+
+void Backend::cancelInstall() {
+    if (m_installing.type < 0)
+        clearPending();
+}
+
+void Backend::prepareInstall(const QString &path) {
+    if (path.isEmpty()) {
+        // The window passes an empty path when more than one file lands.
+        setError(tr("Drop one file to install it"));
+        return;
+    }
+    const QFileInfo info(path);
+    const QString fileName = info.fileName();
+    if (!info.exists()) {
+        setStatus(tr("Could not install %1").arg(fileName));
+        setError(tr("Choose an AppImage, Flatpak or archive file"));
+        return;
+    }
+
+    PendingInstall pending;
+    pending.path = info.absoluteFilePath();
+    pending.size = formatSize(info.size());
+    const QString lower = fileName.toLower();
+
+    if (lower.endsWith(".appimage")) {
+        pending.type = 0;
+        pending.name = humanAppImageName(fileName);
+        pending.slug = slugify(pending.name);
+        pending.destination = m_appsDirectory + "/" + fileName;
+        pending.replace = QFileInfo::exists(pending.destination);
+        setError({});
+        setPending(pending);
+        return;
+    }
+    if (lower.endsWith(".flatpak")) {
+        pending.type = 1;
+        pending.name = humanAppImageName(fileName.left(fileName.size() - 8) + ".AppImage");
+        pending.slug = slugify(pending.name);
+        setError({});
+        setPending(pending);
+        return;
+    }
+
+    const bool zip = lower.endsWith(".zip");
+    static const QStringList archiveSuffixes{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tar", ".zip"};
+    bool isArchive = false;
+    for (const QString &suffix : archiveSuffixes)
+        isArchive = isArchive || lower.endsWith(suffix);
+    if (!isArchive) {
+        setStatus(tr("Could not install %1").arg(fileName));
+        setError(tr("Choose an AppImage, Flatpak or archive file"));
+        return;
+    }
+
+    // An archive is listed before anything is offered: its entries decide
+    // both whether it may be unpacked at all and where it will land.
+    pending.type = 2;
+    pending.name = humanAppImageName(archiveBaseName(fileName) + ".AppImage");
+    pending.slug = slugify(pending.name);
+    pending.destination = m_archiveRoot + "/" + pending.slug;
+    pending.replace = QDir(pending.destination).exists();
+
+    const QString toolPath = zip ? m_unzip : m_tar;
+    if (toolPath.isEmpty()) {
+        setStatus(tr("Could not install %1").arg(pending.name));
+        setError(zip ? tr("Cannot find unzip") : tr("Cannot find tar"));
+        return;
+    }
+
+    m_preparing = pending;
+    m_listEntries.clear();
+    m_listStage = 0;
+    setError({});
+    setBusy(true);
+    setStatus(tr("Inspecting %1…").arg(pending.name));
+    m_locker = std::make_unique<QEventLoopLocker>();
+    if (zip)
+        m_list.start(toolPath, {"-Z1", pending.path});
+    else
+        m_list.start(toolPath, {"-tf", pending.path});
+}
+
+void Backend::onListFinished(int code, QProcess::ExitStatus exit) {
+    if (m_preparing.type != 2)
+        return;
+    auto fail = [this](const QString &detail) {
+        const QString name = m_preparing.name;
+        m_preparing = PendingInstall{};
+        m_locker.reset();
+        setBusy(false);
+        setStatus(tr("Could not install %1").arg(name));
+        setError(detail);
+    };
+    if (code != 0 || exit != QProcess::NormalExit) {
+        QString detail = QString::fromUtf8(m_list.readAllStandardError()).trimmed();
+        if (detail.isEmpty())
+            detail = QString::fromUtf8(m_list.readAllStandardOutput()).trimmed();
+        fail(detail.isEmpty() ? m_list.errorString() : detail);
+        return;
+    }
+
+    const bool zip = m_preparing.path.toLower().endsWith(".zip");
+    const QString output = QString::fromUtf8(m_list.readAllStandardOutput());
+
+    if (!zip && m_listStage == 0) {
+        // Names first; a second pass collects link targets to check.
+        m_listEntries = output.split('\n', Qt::SkipEmptyParts);
+        for (QString &entry : m_listEntries)
+            entry = entry.trimmed();
+        m_listStage = 1;
+        m_list.start(m_tar, {"-tvf", m_preparing.path});
+        return;
+    }
+
+    QStringList linkTargets;
+    if (!zip) {
+        for (const QString &line : output.split('\n', Qt::SkipEmptyParts))
+            if (line.contains(" -> "))
+                linkTargets << line.section(" -> ", 1, 1).trimmed();
+    } else {
+        m_listEntries = output.split('\n', Qt::SkipEmptyParts);
+        for (QString &entry : m_listEntries)
+            entry = entry.trimmed();
+    }
+
+    if (!archiveIsSafe(m_listEntries, linkTargets)) {
+        fail(tr("The archive contains unsafe paths"));
+        return;
+    }
+
+    PendingInstall pending = m_preparing;
+    m_preparing = PendingInstall{};
+    m_locker.reset();
+    setBusy(false);
+    setPending(pending);
+}
+
+void Backend::install() {
+    if (!m_hasPending || m_installing.type >= 0)
+        return;
+    m_installing = m_pending;
+    clearPending();
+
+    setError({});
+    setBusy(true);
+    setStatus(tr("Installing %1…").arg(m_installing.name));
+    m_locker = std::make_unique<QEventLoopLocker>();
+
+    switch (m_installing.type) {
+    case 0: {
+        if (m_cp.isEmpty()) {
+            finishInstall(false, tr("Cannot find cp"));
+            return;
+        }
+        QDir().mkpath(m_appsDirectory);
+        m_install.start(m_cp, {m_installing.path, m_installing.destination});
+        return;
+    }
+    case 1: {
+        if (m_flatpak.isEmpty()) {
+            finishInstall(false, tr("Cannot find flatpak"));
+            return;
+        }
+        m_install.start(m_flatpak, {"install", "--user", "-y", m_installing.path});
+        return;
+    }
+    case 2: {
+        const bool zip = m_installing.path.toLower().endsWith(".zip");
+        const QString toolPath = zip ? m_unzip : m_tar;
+        if (toolPath.isEmpty()) {
+            finishInstall(false, zip ? tr("Cannot find unzip") : tr("Cannot find tar"));
+            return;
+        }
+        QDir().mkpath(m_installing.destination);
+        if (zip)
+            m_install.start(toolPath, {"-q", "-o", m_installing.path, "-d", m_installing.destination});
+        else
+            m_install.start(toolPath, {"-xf", m_installing.path, "-C", m_installing.destination});
+        return;
+    }
+    default:
+        finishInstall(false, tr("Choose an AppImage, Flatpak or archive file"));
+    }
+}
+
+void Backend::onInstallProcessFinished(int code, QProcess::ExitStatus exit) {
+    if (m_installing.type < 0)
+        return;
+    const bool ok = code == 0 && exit == QProcess::NormalExit;
+    QString detail = QString::fromUtf8(m_install.readAllStandardError()).trimmed();
+    if (detail.isEmpty())
+        detail = QString::fromUtf8(m_install.readAllStandardOutput()).trimmed();
+    if (detail.isEmpty())
+        detail = m_install.errorString();
+
+    switch (m_installing.type) {
+    case 0: {
+        if (!ok) {
+            QFile::remove(m_installing.destination);
+            finishInstall(false, detail);
+            return;
+        }
+        const QFileInfo destination(m_installing.destination);
+        QFile::setPermissions(m_installing.destination,
+                              destination.permissions() | QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther);
+        const bool launcher = writeLauncher(m_installing.slug, m_installing.name, m_installing.destination,
+                                            "application-x-executable", {});
+        finishInstall(true, {}, launcher);
+        return;
+    }
+    case 1:
+        finishInstall(ok, detail);
+        return;
+    case 2: {
+        if (!ok) {
+            QDir(m_installing.destination).removeRecursively();
+            finishInstall(false, detail);
+            return;
+        }
+        finishInstall(true, {}, buildArchiveLauncher(m_installing.destination));
+        return;
+    }
+    default:
+        finishInstall(false, detail);
+    }
+}
+
+void Backend::finishInstall(bool success, const QString &detail, bool withLauncher) {
+    const QString name = m_installing.name;
+    m_installing = PendingInstall{};
+    m_locker.reset();
+    setBusy(false);
+    if (success) {
+        setError({});
+        refresh();
+        // After the refresh: see the removal handler in the constructor.
+        m_announce = withLauncher ? tr("Installed %1").arg(name) : tr("Installed %1 without a launcher").arg(name);
+    } else {
+        // No refresh: the list did not change, and a refresh would
+        // overwrite the failure this status line is showing.
+        setStatus(tr("Could not install %1").arg(name));
+        setError(detail);
+    }
+}
+
+bool Backend::writeLauncher(const QString &slug, const QString &name, const QString &executable,
+                            const QString &icon, const QString &comment) {
+    if (m_directories.isEmpty() || executable.isEmpty())
+        return false;
+    const QString directory = m_directories.first();
+    QDir().mkpath(directory);
+    auto oneLine = [](QString text) { return text.replace('\n', ' ').trimmed(); };
+
+    QString content = "[Desktop Entry]\nType=Application\nName=" + oneLine(name) + "\n";
+    if (!comment.isEmpty())
+        content += "Comment=" + oneLine(comment) + "\n";
+    content += "Exec=" + desktopExec(executable) + "\n";
+    content += "Icon=" + oneLine(icon.isEmpty() ? QString("application-x-executable") : icon) + "\n";
+    content += "Terminal=false\nCategories=Utility;\nStartupWMClass=" + slug + "\n";
+
+    QFile file(directory + "/" + slug + ".desktop");
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    return file.write(content.toUtf8()) == content.toUtf8().size();
+}
+
+bool Backend::buildArchiveLauncher(const QString &destination) {
+    // The shallowest desktop entry inside the archive is the app's own
+    // launcher; reuse its name, comment and icon, with Exec rewritten to
+    // the extracted file.
+    QString desktopPath;
+    {
+        QDirIterator it(destination, QDirIterator::Subdirectories);
+        int bestDepth = INT_MAX;
+        while (it.hasNext()) {
+            it.next();
+            const QString path = it.filePath();
+            if (!path.endsWith(".desktop", Qt::CaseInsensitive))
+                continue;
+            const int depth = path.count('/');
+            if (depth < bestDepth) {
+                bestDepth = depth;
+                desktopPath = path;
+            }
+        }
+    }
+
+    auto findInTree = [&destination](const QString &baseName) {
+        QString best;
+        int bestDepth = INT_MAX;
+        QDirIterator it(destination, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            if (it.fileName() != baseName)
+                continue;
+            const int depth = it.filePath().count('/');
+            if (depth < bestDepth) {
+                bestDepth = depth;
+                best = it.filePath();
+            }
+        }
+        return best;
+    };
+
+    if (!desktopPath.isEmpty()) {
+        QString name, icon, comment, exec;
+        QFile file(desktopPath);
+        if (file.open(QIODevice::ReadOnly)) {
+            while (!file.atEnd()) {
+                const QString line = QString::fromUtf8(file.readLine()).trimmed();
+                const qsizetype equals = line.indexOf('=');
+                if (equals < 0)
+                    continue;
+                const QString key = line.left(equals).trimmed();
+                const QString value = line.mid(equals + 1).trimmed();
+                if (key == "Name" && name.isEmpty())
+                    name = value;
+                else if (key == "Icon" && icon.isEmpty())
+                    icon = value;
+                else if (key == "Comment" && comment.isEmpty())
+                    comment = value;
+                else if (key == "Exec" && exec.isEmpty())
+                    exec = value;
+            }
+        }
+        const QString token = execExecutable(exec);
+        QString executable;
+        if (!token.isEmpty()) {
+            if (QDir::isAbsolutePath(token) && QFileInfo::exists(token))
+                executable = token;
+            else {
+                const QString beside = QFileInfo(desktopPath).absolutePath() + "/" + token;
+                executable = QFileInfo::exists(beside) ? beside : findInTree(QFileInfo(token).fileName());
+            }
+        }
+        if (!executable.isEmpty())
+            return writeLauncher(m_installing.slug, name.isEmpty() ? m_installing.name : name, executable, icon,
+                                 comment);
+        return false;
+    }
+
+    // No launcher inside: a lone executable at the top level is the app.
+    QStringList executables;
+    for (const QFileInfo &file : QDir(destination).entryInfoList(QDir::Files))
+        if (file.isExecutable())
+            executables << file.absoluteFilePath();
+    if (executables.size() == 1)
+        return writeLauncher(m_installing.slug, m_installing.name, executables.first(), {}, {});
+    return false;
 }
