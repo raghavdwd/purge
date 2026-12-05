@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Purge
+Comment=Uninstall graphical applications
+Name[da]=Purge
+Comment[da]=Afinstaller programmer
+Exec=purge
+Icon=purge
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=purge
