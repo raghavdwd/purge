@@ -84,6 +84,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool installFailed READ installFailed NOTIFY installingChanged)
     Q_PROPERTY(double installProgress READ installProgress NOTIFY installProgressChanged)
     Q_PROPERTY(QString installLog READ installLog NOTIFY installLogChanged)
+    Q_PROPERTY(QString installName READ installName NOTIFY installingChanged)
 
 public:
     // A launcher found on disk, before anything is known about its owner.
@@ -142,6 +143,7 @@ public:
     bool installFailed() const { return m_installFailed; }
     double installProgress() const { return m_installProgress; }
     QString installLog() const { return m_installLog; }
+    QString installName() const { return m_installName; }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void remove(int row);
@@ -231,6 +233,7 @@ private:
     QString m_removingPackage;
     QString m_announce;
     QString m_installLog;
+    QString m_installName;
     double m_installProgress = -1;
     bool m_installFailed = false;
     bool m_installCancelled = false;

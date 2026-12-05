@@ -981,6 +981,7 @@ void Backend::dismissInstallResult() {
     if (m_installing.type >= 0)
         return;
     m_installFailed = false;
+    m_installName.clear();
     if (!m_installLog.isEmpty()) {
         m_installLog.clear();
         emit installLogChanged();
@@ -1190,6 +1191,7 @@ void Backend::install() {
     if (!m_hasPending || m_installing.type >= 0)
         return;
     m_installing = m_pending;
+    m_installName = m_pending.name;
     clearPending();
 
     m_installFailed = false;
@@ -1310,11 +1312,13 @@ void Backend::finishInstall(bool success, const QString &detail, bool withLaunch
     setInstallProgress(success ? 1.0 : cancelled ? -1.0 : m_installProgress);
     emit installingChanged();
     if (success) {
+        m_installName.clear();
         setError({});
         refresh();
         // After the refresh: see the removal handler in the constructor.
         m_announce = withLauncher ? tr("Installed %1").arg(name) : tr("Installed %1 without a launcher").arg(name);
     } else if (cancelled) {
+        m_installName.clear();
         // No refresh: the partial install was cleaned up by the failure
         // path, and the list did not change.
         setStatus(tr("Install cancelled"));

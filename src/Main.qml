@@ -555,7 +555,7 @@ ApplicationWindow {
         }
         ColumnLayout {
             spacing: 14
-            implicitWidth: 460
+            implicitWidth: 560
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
@@ -669,15 +669,15 @@ ApplicationWindow {
             if (backend.installFailed)
                 backend.dismissInstallResult()
         }
-        padding: 24
+        padding: 30
         background: Rectangle {
             color: theme.background
             border.color: theme.colors.selection
             radius: theme.radius
         }
         ColumnLayout {
-            spacing: 14
-            implicitWidth: 460
+            spacing: 18
+            implicitWidth: 640
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
@@ -793,6 +793,8 @@ ApplicationWindow {
                 spacing: 8
                 Button {
                     objectName: "cancelInstall"
+                    Layout.preferredHeight: 42
+                    Layout.minimumWidth: 118
                     text: qsTr("Cancel")
                     focusPolicy: Qt.NoFocus
                     Material.roundedScale: theme.radius
@@ -804,6 +806,8 @@ ApplicationWindow {
                 Button {
                     id: confirmInstallButton
                     objectName: "confirmInstall"
+                    Layout.preferredHeight: 42
+                    Layout.minimumWidth: 118
                     text: qsTr("Install")
                     highlighted: true
                     focusPolicy: Qt.NoFocus
@@ -824,25 +828,80 @@ ApplicationWindow {
                 visible: backend.installing || backend.installFailed
                 spacing: 12
 
-                Label {
-                    objectName: "installStatus"
+                RowLayout {
                     Layout.fillWidth: true
-                    text: backend.status
-                    color: theme.foreground
-                    font.pixelSize: 18
-                    font.bold: true
-                    horizontalAlignment: Text.AlignLeft
-                    wrapMode: Text.Wrap
+                    spacing: 16
+                    Rectangle {
+                        Layout.preferredWidth: 56
+                        Layout.preferredHeight: 56
+                        radius: Math.min(14, theme.radius)
+                        color: theme.accent
+                        Label {
+                            anchors.centerIn: parent
+                            text: backend.installName.charAt(0).toUpperCase()
+                            color: theme.accentForeground
+                            font.pixelSize: 26
+                            font.bold: true
+                        }
+                    }
+                    Label {
+                        objectName: "installStatus"
+                        Layout.fillWidth: true
+                        text: backend.status
+                        color: theme.foreground
+                        font.pixelSize: 20
+                        font.bold: true
+                        horizontalAlignment: Text.AlignLeft
+                        wrapMode: Text.Wrap
+                    }
                 }
-                ProgressBar {
-                    objectName: "installProgressBar"
+                RowLayout {
                     Layout.fillWidth: true
-                    value: backend.installProgress >= 0 ? backend.installProgress : 0
-                    indeterminate: backend.installProgress < 0
+                    spacing: 12
+                    Rectangle {
+                        id: progressTrack
+                        objectName: "installProgressBar"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 12
+                        radius: Math.min(6, theme.radius)
+                        color: Qt.rgba(theme.colors.selection.r, theme.colors.selection.g, theme.colors.selection.b, 0.45)
+                        clip: true
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            width: backend.installProgress >= 0 ? progressTrack.width * backend.installProgress : progressTrack.width * 0.35
+                            radius: Math.min(6, theme.radius)
+                            color: theme.accent
+                            Behavior on width {
+                                NumberAnimation {
+                                    duration: 180
+                                    easing.type: Easing.OutQuad
+                                }
+                            }
+                            SequentialAnimation on x {
+                                running: backend.installProgress < 0
+                                loops: Animation.Infinite
+                                NumberAnimation {
+                                    from: -progressTrack.width * 0.35
+                                    to: progressTrack.width
+                                    duration: 1100
+                                    easing.type: Easing.InOutQuad
+                                }
+                            }
+                        }
+                    }
+                    Label {
+                        visible: backend.installProgress >= 0
+                        text: Math.round(backend.installProgress * 100) + "%"
+                        color: theme.foreground
+                        font.pixelSize: 14
+                        font.bold: true
+                    }
                 }
                 Rectangle {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 170
+                    Layout.preferredHeight: Math.max(140, Math.min(230, win.height * 0.3))
                     radius: Math.min(4, theme.radius)
                     color: "transparent"
                     border.color: theme.colors.selection
@@ -858,7 +917,8 @@ ApplicationWindow {
                             width: logFlick.width
                             text: backend.installLog
                             wrapMode: Text.Wrap
-                            font.pixelSize: 12
+                            font.family: "monospace"
+                            font.pixelSize: 13
                             color: theme.foreground
                             opacity: 0.8
                             onPaintedHeightChanged: logFlick.contentY = Math.max(0, logFlick.contentHeight - logFlick.height)
@@ -870,6 +930,8 @@ ApplicationWindow {
                     spacing: 8
                     Button {
                         objectName: "cancelRunningInstall"
+                        Layout.preferredHeight: 42
+                        Layout.minimumWidth: 118
                         text: qsTr("Cancel")
                         visible: backend.installing
                         focusPolicy: Qt.NoFocus
@@ -879,6 +941,8 @@ ApplicationWindow {
                     Button {
                         id: closeInstallButton
                         objectName: "closeInstall"
+                        Layout.preferredHeight: 42
+                        Layout.minimumWidth: 118
                         visible: backend.installFailed
                         text: qsTr("Close")
                         highlighted: true
