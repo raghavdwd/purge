@@ -321,7 +321,7 @@ Application ApplicationModel::applicationAt(int row) const {
 Backend::Backend(const QString &desktopDirectories, const QString &pacman, const QString &flatpak,
                  const QString &pkexec, const QString &iconDirectories, const QString &appImageDirectories,
                  FilePicker *picker, const QString &tar, const QString &unzip, const QString &cp,
-                 const QString &archiveDirectory, QObject *parent)
+                 const QString &archiveDirectory, const QString &flatpakExportsDirectory, QObject *parent)
     : QObject(parent),
       m_pacman(tool("pacman", pacman)),
       m_flatpak(tool("flatpak", flatpak)),
@@ -343,6 +343,9 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
                             ? QDir::homePath() + "/Applications"
                             : appImageDirectories.split(':', Qt::SkipEmptyParts).first()),
       m_archiveRoot(archiveDirectory.isEmpty() ? QDir::homePath() + "/.local/share/purge" : archiveDirectory),
+      m_flatpakExports(flatpakExportsDirectory.isEmpty()
+                             ? QDir::homePath() + "/.local/share/flatpak/exports/share/applications"
+                             : flatpakExportsDirectory),
       m_picker(picker) {
     m_filtered.setSourceModel(&m_model);
     m_filtered.setFilterRole(ApplicationModel::NameRole);
@@ -357,6 +360,15 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
         m_removing = false;
         m_locker.reset();
         if (code == 0 && exit == QProcess::NormalExit) {
+            // The launcher link Purge made for a user Flatpak goes with it.
+            if (!m_removingPackage.isEmpty()) {
+                const QString link = userApplicationsDirectory() + "/" + m_removingPackage + ".desktop";
+                const QFileInfo linkInfo(link);
+                if (linkInfo.isSymLink()
+                    && QFileInfo(linkInfo.symLinkTarget()).absoluteFilePath().startsWith(m_flatpakExports))
+                    QFile::remove(link);
+                m_removingPackage.clear();
+            }
             setError({});
             refresh();
             // After the refresh, so the scan it may still deliver while
@@ -369,6 +381,7 @@ Backend::Backend(const QString &desktopDirectories, const QString &pacman, const
     });
     // A command that cannot start still finishes the work and lets the window close.
     connect(&m_remove, &QProcess::errorOccurred, this, [this] {
+        m_removingPackage.clear();
         if (!m_removing)
             return;
         const QString name = m_removingName;
@@ -732,6 +745,9 @@ void Backend::scanFinished() {
         }
     }
 
+    for (const Application &app : applications)
+        linkFlatpakLauncher(app);
+
     QCollator collator;
     collator.setCaseSensitivity(Qt::CaseInsensitive);
     std::sort(applications.begin(), applications.end(), [&collator](const Application &a, const Application &b) {
@@ -784,6 +800,9 @@ void Backend::remove(int row) {
         return;
     }
 
+    if (app.flatpak)
+        m_removingPackage = app.package;
+
     QString command;
     QStringList arguments;
     if (app.flatpak && app.installation != "system") {
@@ -807,6 +826,35 @@ void Backend::remove(int row) {
     setError({});
     setStatus(tr("Removing %1…").arg(app.name));
     m_remove.start(command, arguments);
+}
+
+QString Backend::userApplicationsDirectory() const {
+    for (const QString &directory : m_directories)
+        if (directory.startsWith(QDir::homePath()))
+            return directory;
+    return m_directories.isEmpty() ? QString() : m_directories.first();
+}
+
+// Link a user Flatpak's launcher into the user's applications directory.
+// The Omarchy shell watches that directory from startup, but not the
+// Flatpak exports directory — which may not even have existed then — so
+// a freshly installed user Flatpak is invisible in the launcher until
+// the shell restarts. The link follows the exports file, so updates and
+// the uninstall cleanup above keep it honest.
+void Backend::linkFlatpakLauncher(const Application &app) {
+    if (!app.flatpak || app.installation != "user")
+        return;
+    const QString directory = userApplicationsDirectory();
+    if (directory.isEmpty())
+        return;
+    const QString source = m_flatpakExports + "/" + app.package + ".desktop";
+    const QString link = directory + "/" + app.package + ".desktop";
+    if (!QFileInfo::exists(source))
+        return;
+    const QFileInfo linkInfo(link);
+    if (linkInfo.isSymLink() || linkInfo.exists())
+        return;
+    QFile::link(source, link);
 }
 
 // An AppImage uninstall is deleting its file, plus the launcher that points

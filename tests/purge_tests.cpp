@@ -94,7 +94,7 @@ QString fakeFlatpak(const QString &directory) {
           "if [ \"$1\" = \"install\" ]; then printf '%s\\n' \"$@\" >> '" + directory
               + "/flatpak-installed'; exit 0; fi\n"
           "if [ \"$1\" = \"uninstall\" ]; then printf '%s\\n' \"$@\" >> '" + directory
-              + "/flatpak-removed'; exit 0; fi\n"
+              + "/flatpak-removed'; sed -i '/^io.github.anil_e.Codd/d' '" + directory + "/flatpaks.txt'; exit 0; fi\n"
           "exit 1\n");
     QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     return command;
@@ -557,6 +557,31 @@ exit 1
         QTRY_COMPARE(backend.error(), QString("The archive contains unsafe paths"));
         QVERIFY(!backend.installPending());
         QVERIFY(!QDir(archiveRoot + "/evil").exists());
+    }
+
+    void userFlatpakGetsLauncherLinkAndLosesItOnRemoval() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString exportsApps = dir.path() + "/exports/applications";
+        QVERIFY(QDir().mkpath(exportsApps));
+        QVERIFY(write(exportsApps + "/io.github.anil_e.Codd.desktop",
+                      "[Desktop Entry]\nName=Codd\nExec=flatpak run io.github.anil_e.Codd\n"
+                      "X-Flatpak=io.github.anil_e.Codd\n"));
+        QVERIFY(write(dir.path() + "/flatpaks.txt",
+                      "com.stremio.Stremio\tsystem\t1.3.0\t134.0 MB\nio.github.anil_e.Codd\tuser\t0.17.0\t27.0 MB\n"));
+        Backend backend(apps + ":" + exportsApps, fakePacman(dir.path()), fakeFlatpak(dir.path()),
+                        fakePkexec(dir.path()), QString(), dir.path() + "/Applications", nullptr, QString(),
+                        QString(), QString(), QString(), exportsApps);
+        QTRY_COMPARE(backend.apps()->rowCount(), 4);
+        QCOMPARE(backend.apps()->index(0, 0).data(ApplicationModel::NameRole).toString(), QString("Codd"));
+        const QString link = apps + "/io.github.anil_e.Codd.desktop";
+        QVERIFY(QFileInfo(link).isSymLink());
+        QCOMPARE(QFileInfo(link).symLinkTarget(), exportsApps + "/io.github.anil_e.Codd.desktop");
+
+        backend.remove(0);
+        QTRY_COMPARE(backend.status(), QString("Removed Codd"));
+        QVERIFY(!QFileInfo(link).isSymLink());
+        QTRY_COMPARE(backend.apps()->rowCount(), 3);
     }
 
     void backendFiltersByName() {

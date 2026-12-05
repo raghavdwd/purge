@@ -125,7 +125,8 @@ public:
                      const QString &flatpak = {}, const QString &pkexec = {},
                      const QString &iconDirectories = {}, const QString &appImageDirectories = {},
                      FilePicker *picker = nullptr, const QString &tar = {}, const QString &unzip = {},
-                     const QString &cp = {}, const QString &archiveDirectory = {}, QObject *parent = nullptr);
+                     const QString &cp = {}, const QString &archiveDirectory = {},
+                     const QString &flatpakExportsDirectory = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QAbstractItemModel *apps() { return &m_filtered; }
@@ -169,6 +170,8 @@ private:
     void scanFinished();
     void countFinished(QProcess *process, QString *target, bool *done, int generation);
     void removeAppImage(const Application &app);
+    QString userApplicationsDirectory() const;
+    void linkFlatpakLauncher(const Application &app);
     void removeArchive(const Application &app);
     void setStatus(const QString &status);
     void setError(const QString &error);
@@ -203,6 +206,7 @@ private:
     QStringList m_appImageDirectories;
     QString m_appsDirectory;
     QString m_archiveRoot;
+    QString m_flatpakExports;
     FilePicker *m_picker = nullptr;
     ApplicationModel m_model;
     QSortFilterProxyModel m_filtered;
@@ -224,6 +228,7 @@ private:
     QString m_status;
     QString m_error;
     QString m_removingName;
+    QString m_removingPackage;
     QString m_announce;
     QString m_installLog;
     double m_installProgress = -1;
