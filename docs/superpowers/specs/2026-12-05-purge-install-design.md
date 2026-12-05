@@ -90,6 +90,14 @@ this round; computing directory sizes async is a follow-up.
 - `Application` gains source 3 for archive-installed apps; removal
   branches beside the AppImage one.
 
+### Addendum: `.flatpakref`
+
+A `.flatpakref` file rides the Flatpak path: prepare reads its `Name=`
+for the confirm sheet, and install runs
+`flatpak install --user -y --from <file>`, letting Flatpak resolve the
+branch and origin remote itself. If the origin remote is not configured,
+Flatpak's own error is what the window shows.
+
 ## Non-goals
 
 No URLs or remote repositories (local files only). No system Flatpaks.

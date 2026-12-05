@@ -6,7 +6,7 @@ Purge lists the graphical applications installed on your Omarchy machine and rem
 
 Arch packages are removed with `pacman -Rns` and system Flatpaks with `flatpak uninstall`, both through `pkexec` so Polkit asks for permission. User Flatpaks are removed directly. An AppImage is removed by deleting its file, and its launcher too when that launcher is your own; when the file is not yours to delete, that also goes through `pkexec`. Packages installed only as dependencies of what you remove go too; packages other apps still need stay.
 
-Installing works in reverse: drop an `.AppImage`, `.flatpak`, tarball or zip onto the window, or press Ctrl+I / Install…, and Purge shows what it found and where it will go before touching anything. AppImages land in `~/Applications` with a launcher, Flatpak bundles install to the user installation, and archives are checked for unsafe paths, unpacked to `~/.local/share/purge/<name>` and given a launcher from the desktop entry inside. Apps installed from archives appear as Archive apps and remove like everything else.
+Installing works in reverse: drop an `.AppImage`, `.flatpak`, `.flatpakref`, tarball or zip onto the window, or press Ctrl+I / Install…, and Purge shows what it found and where it will go before touching anything. AppImages land in `~/Applications` with a launcher, Flatpak bundles install to the user installation, and archives are checked for unsafe paths, unpacked to `~/.local/share/purge/<name>` and given a launcher from the desktop entry inside. Apps installed from archives appear as Archive apps and remove like everything else.
 
 ## Shortcuts
 

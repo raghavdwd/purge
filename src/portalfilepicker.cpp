@@ -68,6 +68,7 @@ PortalFileFilter PortalFilePicker::installableFilter() const {
             {0, QStringLiteral("*.AppImage")},
             {0, QStringLiteral("*.appimage")},
             {0, QStringLiteral("*.flatpak")},
+            {0, QStringLiteral("*.flatpakref")},
             {0, QStringLiteral("*.tar")},
             {0, QStringLiteral("*.tar.gz")},
             {0, QStringLiteral("*.tgz")},

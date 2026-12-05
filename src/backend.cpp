@@ -225,6 +225,28 @@ QString desktopExec(const QString &executable) {
     return '"' + escaped + '"';
 }
 
+// The app id a .flatpakref file names, for the confirm sheet. Flatpak
+// itself reads the rest (branch, origin) at install time.
+QString readFlatpakRefName(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    bool inSection = false;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.startsWith('[')) {
+            inSection = line == "[Flatpak Ref]";
+            continue;
+        }
+        if (!inSection)
+            continue;
+        const qsizetype equals = line.indexOf('=');
+        if (equals > 0 && line.left(equals).trimmed() == "Name")
+            return line.mid(equals + 1).trimmed();
+    }
+    return {};
+}
+
 QString cleanSize(const QString &size) {
     // Flatpak reports sizes with a non-breaking space before the unit.
     return QString(size).replace(QChar(0xA0), ' ').trimmed();
@@ -911,6 +933,15 @@ void Backend::prepareInstall(const QString &path) {
         setPending(pending);
         return;
     }
+    if (lower.endsWith(".flatpakref")) {
+        pending.type = 1;
+        const QString refName = readFlatpakRefName(pending.path);
+        pending.name = !refName.isEmpty() ? refName : humanAppImageName(fileName.left(fileName.size() - 11) + ".AppImage");
+        pending.slug = slugify(pending.name);
+        setError({});
+        setPending(pending);
+        return;
+    }
     if (lower.endsWith(".flatpak")) {
         pending.type = 1;
         pending.name = humanAppImageName(fileName.left(fileName.size() - 8) + ".AppImage");
@@ -1040,7 +1071,10 @@ void Backend::install() {
             finishInstall(false, tr("Cannot find flatpak"));
             return;
         }
-        m_install.start(m_flatpak, {"install", "--user", "-y", m_installing.path});
+        QStringList arguments{"install", "--user", "-y"};
+        if (m_installing.path.toLower().endsWith(".flatpakref"))
+            arguments << "--from";
+        m_install.start(m_flatpak, arguments << m_installing.path);
         return;
     }
     case 2: {

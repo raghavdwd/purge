@@ -456,6 +456,28 @@ private slots:
         QTRY_COMPARE(backend.status(), QString("Installed com.example.Widget"));
     }
 
+    void installFlatpakRefUsesFrom() {
+        QTemporaryDir dir;
+        const QString apps = setupApps(dir.path());
+        const QString ref = dir.path() + "/com.example.Widget.flatpakref";
+        QVERIFY(write(ref, "[Flatpak Ref]\nName=com.example.Widget\nBranch=beta\nOrigin=flathub\n"
+                           "Runtime=org.freedesktop.Platform\n"));
+        Backend backend(apps, fakePacman(dir.path()), fakeFlatpak(dir.path()), fakePkexec(dir.path()),
+                        QString(), dir.path() + "/Applications");
+        backend.prepareInstall(ref);
+        QVERIFY(backend.installPending());
+        QCOMPARE(backend.pendingInstall().value("type").toInt(), 1);
+        QCOMPARE(backend.pendingInstall().value("name").toString(), QString("com.example.Widget"));
+        backend.install();
+        QTRY_VERIFY(lines(dir.filePath("flatpak-installed")) > 0);
+        const QStringList called = content(dir.filePath("flatpak-installed")).split('\n', Qt::SkipEmptyParts);
+        QVERIFY(called.contains("install"));
+        QVERIFY(called.contains("--user"));
+        QVERIFY(called.contains("--from"));
+        QVERIFY(called.contains(ref));
+        QTRY_COMPARE(backend.status(), QString("Installed com.example.Widget"));
+    }
+
     void archiveInstallsAndLaunchesFromItsDesktopEntry() {
         QTemporaryDir dir;
         const QString apps = setupApps(dir.path());
